@@ -73,6 +73,24 @@ def spawn(root: str | Path, verbose: bool = True) -> int:
     return 0
 
 
+def wait_until_up(root: Path, deadline_seconds: float = 300.0,
+                  poll: float = 3.0) -> tuple[bool, list[dict]]:
+    """Wait until every device answers on its VRP console port.
+
+    Returns (ready, rows) where rows carry each device's state.
+    """
+    from . import lab as labmod
+    lab = labmod.Lab.load(root)
+    end = time.time() + deadline_seconds
+    rows: list[dict] = []
+    while time.time() < end:
+        rows = lab.status().get("devices", [])
+        if rows and all(r.get("vrp") for r in rows):
+            return True, rows
+        time.sleep(poll)
+    return False, rows
+
+
 _DETACHED = 0
 if os.name == "nt":
     _DETACHED = (getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -118,7 +136,6 @@ def run_foreground(root: Path, verbose: bool = True) -> int:
                     .start(wait_ready=False))
     print("drivers ready; starting machines", flush=True)
     lab.start_vms()
-
     for d in devs:
         d.ready.wait(300)
     for d in devs:

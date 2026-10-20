@@ -283,31 +283,66 @@ class Lab:
     # ----------------------------------------------------------- runtime --
     def start_vms(self) -> None:
         for dev in self.devices:
-            state = vbox.vm_state(dev.vm)
+            # do not ask showvminfo first: a machine started by another
+            # process is locked to that process and the query is refused
+            try:
+                state = vbox.vm_state(dev.vm)
+            except Exception:  # noqa: BLE001
+                state = "unknown"
             if state == "running":
                 print(f"  {dev.vm}: already running")
                 continue
             print(f"  {dev.vm}: starting")
-            self._run(["startvm", dev.vm, "--type", "headless"], timeout=300)
+            try:
+                self._run(["startvm", dev.vm, "--type", "headless"], timeout=300)
+            except LabError as exc:
+                # "already locked" means somebody else has it running
+                if "lock" not in str(exc).lower():
+                    raise
+                print(f"  {dev.vm}: already locked by another process, skipped")
 
     def stop_vms(self) -> None:
         for dev in self.devices:
-            state = vbox.vm_state(dev.vm)
+            try:
+                state = vbox.vm_state(dev.vm)
+            except Exception:  # noqa: BLE001
+                state = "unknown"
             if state != "running":
                 continue
             print(f"  {dev.vm}: stopping")
-            self._run(["controlvm", dev.vm, "acpipowerbutton"], timeout=120)
+            try:
+                self._run(["controlvm", dev.vm, "acpipowerbutton"], timeout=120)
+            except LabError:
+                pass
         time.sleep(3)
         for dev in self.devices:
-            if vbox.vm_state(dev.vm) == "running":
-                self._run(["controlvm", dev.vm, "poweroff"], timeout=120)
+            try:
+                if vbox.vm_state(dev.vm) == "running":
+                    self._run(["controlvm", dev.vm, "poweroff"], timeout=120)
+            except Exception:  # noqa: BLE001
+                pass
 
     # --------------------------------------------------------- diagnostics --
     def status(self) -> dict:
+        """Report each device's state.
+
+        The guest ports are the real liveness signal, and they can be probed
+        from any process.  ``showvminfo`` cannot always be used here: a
+        machine that another process started (the lab supervisor) is locked
+        to that process, and a second query is refused with E_ACCESSDENIED.
+        """
         rows = []
         for dev in self.devices:
-            state = vbox.vm_state(dev.vm)
-            ports = agentd.probe_guest_ports(dev.ip) if state == "running" else {}
+            state = "unknown"
+            try:
+                state = vbox.vm_state(dev.vm)
+            except Exception:  # noqa: BLE001
+                pass
+            ports = agentd.probe_guest_ports(dev.ip)
+            alive = ports.get(agentd.AGENTD_CONTROL_PORT, False) or \
+                ports.get(agentd.VRP_CONSOLE_PORT, False)
+            if alive and state == "unknown":
+                state = "running"
             rows.append({
                 "device": dev.name,
                 "vm": dev.vm,

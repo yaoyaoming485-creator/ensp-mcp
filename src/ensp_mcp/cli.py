@@ -115,16 +115,15 @@ def cmd_lab_up(args) -> int:
     # The guests power themselves off when the control socket closes, so the
     # drivers must outlive this command: they run in a detached supervisor.
     print("starting the lab supervisor ...")
+    supervise.stop(args.root)          # a stale one would hold the pipes
     supervise.spawn(args.root, verbose=not args.quiet)
     print("waiting for the devices ...")
-    deadline = time.time() + 300
-    while time.time() < deadline:
-        status = lab.status()
-        up = [d for d in status["devices"] if d["vrp"]]
-        if len(up) == len(status["devices"]) and status["devices"]:
-            break
-        time.sleep(3)
+    ready, _ = supervise.wait_until_up(Path(args.root), deadline_seconds=300)
     lab.print_status()
+    if not ready:
+        print("\nthe lab did not come up; see " + str(supervise.log_file(Path(args.root))),
+              file=sys.stderr)
+        return 1
     print("\nlab is up. Stop it with:  enspctl lab down --root " + str(args.root))
     return 0
 
@@ -270,6 +269,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="enspctl",
         description="Drive Huawei eNSP from the command line.",
     )
+    p.add_argument("--version", action="version", version="enspctl 1.0.0")
     sub = p.add_subparsers(dest="group", required=True)
 
     # ---- topo ----------------------------------------------------------
