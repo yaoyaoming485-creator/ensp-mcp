@@ -66,9 +66,13 @@ REPLACEMENT_CHAR = "\ufffd"
 #: in source, documentation and configuration it is nearly always damage -
 #: and it is damage nobody sees, because the file still decodes.  A topology
 #: file or a captured frame may carry one on purpose, so those are exempt.
-#: Add to these lists when a file legitimately holds one.
+#:
+#: The directories are matched by *name*, anywhere in the tree; the files by
+#: their path relative to the repository root.
 REPLACEMENT_CHAR_EXEMPT_EXTENSIONS = (".topo",)
 REPLACEMENT_CHAR_EXEMPT_DIRS = ("evidence",)
+#: Files that may carry one on purpose, e.g. ``"tests/fixtures/odd.topo"``.
+#: One line and a short reason each - a bare path here is easy to misread.
 REPLACEMENT_CHAR_EXEMPT_FILES: tuple[str, ...] = ()
 
 
