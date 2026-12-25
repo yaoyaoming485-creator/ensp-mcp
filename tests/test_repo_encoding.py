@@ -70,6 +70,15 @@ def test_the_excluded_directories_are_not_walked(checker, tmp_path):
     assert found == {"seen.py"}
 
 
+def test_the_lock_file_is_covered(checker):
+    # uv.lock is TOML with a .lock extension: a BOM in it breaks every install
+    # that reads it, so it belongs to the check even though the extension does
+    # not say "toml"
+    assert ".lock" in checker.TEXT_EXTENSIONS
+    found = {p.name for p in checker.iter_text_files(ROOT)}
+    assert "uv.lock" in found
+
+
 def test_the_repository_is_utf8_without_a_bom(checker):
     checked, problems = checker.check_tree(ROOT)
     assert checked > 0, "no file was checked at all"

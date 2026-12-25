@@ -18,8 +18,11 @@ import os
 import sys
 from pathlib import Path
 
-#: the extensions the check covers
-TEXT_EXTENSIONS = (".py", ".md", ".toml", ".yml", ".yaml", ".json", ".topo")
+#: the extensions the check covers.  ``.lock`` is in there for ``uv.lock``:
+#: the file is TOML, and a byte order mark in it breaks every install that
+#: reads it - which is a much worse morning than a BOM in a .topo.
+TEXT_EXTENSIONS = (".py", ".md", ".toml", ".yml", ".yaml", ".json", ".topo",
+                   ".lock")
 
 #: directories that are never walked, matched by their name anywhere in the
 #: tree.  The first three are the ones that hold the version control data, the
