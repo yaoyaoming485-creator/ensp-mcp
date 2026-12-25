@@ -166,6 +166,67 @@ VPORT_Hal_PortEnable failed! u32Ret = -1
 
 `scripts/patch_resource.py` 负责把地址改成宿主实际下发的那个。
 
+### 4. 四条通道的生命周期
+
+四条通道按客机期望的顺序起来，再按相反的顺序收回去：
+
+| | 通道 | 为什么是这个位置 |
+| --- | --- | --- |
+| 1 | **media** | 客机拿到握手就立刻回连它，所以它必须先在监听 |
+| 2 | **serial** | 握手本身；客机握手做完才会监听 56789 |
+| 3 | **control** | 由它来驱动客机的启动过程 |
+| 4 | **console** | VRP CLI，按需打开 |
+
+释放顺序正好是镜像：先放 console，再放 **control 连接** —— 而关闭控制连接
+恰恰就是让客机自己掉电的那一下 —— 最后才收回串口管道和 media server 这两个
+宿主侧的句柄。
+
+这个顺序写在 `src/ensp_mcp/channels.py` 里（`START_ORDER`、`RELEASE_ORDER`），
+由 `ChannelSet` 负责落实：`add()` 注册通道，`open()` 按启动顺序把通道拉起来，
+`close()` 按释放顺序收回去，`mark_open()` 记录由工作线程带起来的通道，
+`errors` 说明这一轮里出了什么事。一个 `ChannelSet` **只属于一台设备**：
+释放某一台客机的通道绝不会碰到另一台的，所以一台起不来的设备不会把已经在
+跑的设备一起拖下水。supervisor 的重启路径会先把失败设备自己的句柄还回去，
+再去断电重启那台机器；其余正在运行的设备句柄照旧不动。
+
+### 5. 控制台是一台状态机
+
+控制台是读设备状态的唯一途径，它自己有一套不大的协议：提示符、
+「press any key」横幅、每条命令的回显、`-- More --` 分页、再回到提示符。
+这就是一台状态机，`src/ensp_mcp/console_state.py` 把它做成状态机：
+
+| 状态 | 含义 |
+| --- | --- |
+| `disconnected` | 没有会话 |
+| `waiting_for_prompt` | 等客机给出提示符 |
+| `ready` | 停在提示符上，没有在飞的东西 |
+| `command_sent` | 命令已经写出去了 |
+| `awaiting_echo` | 命令出去了，回显还没回来 |
+| `awaiting_prompt` | 回显回来了，提示符还没回来 |
+| `paged` | 客机在等一个键，好把下一页显示出来 |
+| `failed` | 会话已经坏了 |
+
+于是每一种失败都只有一个名字、一个错误码：
+
+| 发生了什么 | 错误码 |
+| --- | --- |
+| 连接被拒绝或被关闭 | `console_unreachable` |
+| 提示符始终没回来 | `console_timeout` |
+| 提示符回来了，但没有回显 | `console_echo_missing` |
+
+`ConsoleMachine(stream, *, label="", min_prompt_wait=6.0, wake_timeout=12.0,
+attempts=3)` 就是全部：`wake()` 等完开机横幅，`execute()` 发一条命令并证明它
+真的跑了，`run()` 发一串命令，`drain()` 读数据并应答分页器，`close()` 把流还回去。
+
+状态机只跟一个**字节流**打交道 —— `sendall` / `recv` / `settimeout` /
+`close`，正好是 socket 本来就有的那套表面 —— 而负责开这个流的 transport 是
+可注入的：`src/ensp_mcp/transport.py` 放着这个接口和默认适配器（就是一条到
+客机 40000 端口的普通 TCP 连接）。所以测试可以用一段内存里的流把整套协议跑
+起来，完全不需要硬件。
+
+**没有退路**：够不到的控制台就是错误，绝不会拿截屏来回答。状态机根本没有
+import 截屏那段代码，文本这条路也退化不成像素。
+
 ## 操作手册
 
 从零跑通一个 lab、下发配置、验收、故障排查，见 [`docs/operations.zh-CN.md`](docs/operations.zh-CN.md)。
@@ -680,6 +741,12 @@ Time Zone(China-Standard-Time) : UTC-08:00
 | `tests/smoke.py` | 模块级：型号目录、`.topo` 构建/写/读往返、校验失败路径、解析真实 eNSP 拓扑、VirtualBox 盘点、截屏、键盘注入、**真实 VRP 控制台、agentd 控制握手** |
 | `tests/test_console_text.py` | 文本控制台：开机 banner 不能把命令吞掉、没执行的命令必须显式失败、文本通道绝不能碰屏幕代码 |
 | `tests/mcp_client.py` | 按 JSON-RPC stdio 驱动服务器：像 Agent 一样 `initialize`、`tools/list`，然后**逐个调用全部 18 个工具**并检查结果 |
+
+`tests/` 下其余的是 pytest 原生用例，由 `pytest` 自己收集：
+`test_console_state.py` 用内存流驱动控制台状态机，`test_channels.py` 钉住
+通道的启动与释放顺序，`test_error_codes.py` 钉住错误码，
+`test_repo_encoding.py` 钉住编码检查；而 `tests/test_suites.py` 把上面三套
+脚本式套件当子进程跑，把它们的输出翻译成 pytest 结果。
 
 `mcp_client.py` 是真正的验收测试 —— 它断言服务器公布了全部 18 个工具，
 注册表与 `tools/list` 一致、每个工具都带着注册表里的元数据，

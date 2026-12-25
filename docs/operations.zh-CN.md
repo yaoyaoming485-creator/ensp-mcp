@@ -217,6 +217,14 @@ enspctl lab create ... --nic nat
 `192.168.56.101:40000` 能 TCP 连上但发命令被 reset，通常是**客机正在死**（VPORT 或
 VRP 退了），不是 VRP 拒绝。先看 lab 日志里有没有重启记录。
 
+**没有回显的命令，可能其实已经执行了。** 回显是「命令没进 CLI」的唯一证据，所以
+控制台看不见回显时会重试，最多三次。对被开机横幅吃掉的重试是对的，对**非幂等**
+命令就不对：`reboot`、`reset`、写 flash、清配置。重放这类命令之前，先看控制台
+本身（`display version`、`display current-configuration`），按设备现在的状态
+决定，而不是按工具报给你的错误。错误码说的是哪一类故障：
+`console_echo_missing`（控制台答了，只是没回显）、`console_timeout`（控制台突然
+没声了）、`console_unreachable`（连接被关闭）。
+
 ### 4.4 接口全部 `down/down`
 
 往镜像里写了与客机板子不匹配的接口表，会导致 `VPORT_Hal_PortEnable` 失败、所有口起不来。

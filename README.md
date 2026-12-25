@@ -177,6 +177,75 @@ interface sockets to a fixed address; if that address is not the one the guest
 actually owns, VRP exits with `Start port 0 fail` /
 `VPORT_Hal_PortEnable failed!`. `scripts/patch_resource.py` rewrites it.
 
+### 4. The channels' lifecycle
+
+The four channels come up in the order the guest expects, and they are let go
+again in the reverse:
+
+| | Channel | Why it is there |
+| --- | --- | --- |
+| 1 | **media** | the guest dials back to it as soon as it has the handshake, so it has to be listening by then |
+| 2 | **serial** | the handshake; the guest only listens on 56789 once it is done |
+| 3 | **control** | it drives the guest's start-up |
+| 4 | **console** | the VRP CLI, opened on demand |
+
+The release order is the mirror image: the console goes first, then the
+**control connection** — and closing the control connection is exactly what
+makes the guest power itself off — and the host-side handles of the serial
+pipe and the media server go last.
+
+`src/ensp_mcp/channels.py` holds that order (`START_ORDER`, `RELEASE_ORDER`)
+and the `ChannelSet` that enforces it: `add()` registers a channel, `open()`
+takes them up in the start order, `close()` releases them in the release
+order, `mark_open()` records a channel that a worker thread brought up, and
+`errors` says what went wrong in the round. A `ChannelSet` belongs to **one
+device**: releasing one guest's channels never touches another's, so a device
+that fails to come up does not take the running devices with it. The
+supervisor's restart path gives a failed device's handles back before it
+power-cycles the machine, and the devices that are running keep theirs.
+
+### 5. The console is a state machine
+
+The console is the only way to read device state, and it has a small
+protocol of its own: a prompt, the "press any key" banner, the echo of
+every command, the `-- More --` pager, and the prompt again. That is a state
+machine, and `src/ensp_mcp/console_state.py` makes it one:
+
+| State | What it means |
+| --- | --- |
+| `disconnected` | no session |
+| `waiting_for_prompt` | waiting for the device to show a prompt |
+| `ready` | at a prompt, nothing in flight |
+| `command_sent` | the command has been written |
+| `awaiting_echo` | the command is out, the echo has not come back yet |
+| `awaiting_prompt` | the echo came back, the prompt has not |
+| `paged` | the device is waiting for a key to show the next page |
+| `failed` | the session is broken |
+
+So that every failure has one name and one error code:
+
+| What happened | Code |
+| --- | --- |
+| the connection was refused or closed | `console_unreachable` |
+| the prompt never came back | `console_timeout` |
+| the prompt came, but the echo did not | `console_echo_missing` |
+
+`ConsoleMachine(stream, *, label="", min_prompt_wait=6.0, wake_timeout=12.0,
+attempts=3)` is the whole of it: `wake()` waits out the boot banner,
+`execute()` runs one command and proves it ran, `run()` runs a list of them,
+`drain()` reads and answers the pager, and `close()` gives the stream back.
+
+The machine talks to a **stream** — `sendall` / `recv` / `settimeout` /
+`close`, the surface a socket already has — and the transport that opens
+that stream is injectable: `src/ensp_mcp/transport.py` holds the interface
+and the default adapter, which is a plain TCP socket to the guest's port
+40000. A test can therefore drive the whole protocol with an in-memory
+stream and no hardware at all.
+
+There is **no fallback**: a console that cannot be reached is an error, and
+it is never answered with a screenshot. The screen code is not imported by
+the state machine, and the text path cannot degrade into pixels.
+
 ## Operations
 
 The runbook — prerequisites, a lab in five minutes, verifying with ping, and a
@@ -800,6 +869,13 @@ Three suites, all green:
 | `tests/smoke.py` | module level: catalogue, `.topo` build/write/read round-trip, validation failures, parsing a real eNSP-authored topology, VirtualBox inventory, screenshot, keyboard injection |
 | `tests/test_console_text.py` | the text console: the boot banner must not swallow a command, a command that did not run must fail loudly, and the text path must never touch the screen code |
 | `tests/mcp_client.py` | drives the server over JSON-RPC stdio like an agent does: `initialize`, `tools/list`, then calls **every** tool and checks the results |
+
+The rest of `tests/` is pytest-native and is collected by `pytest` itself:
+`test_console_state.py` drives the console state machine with an in-memory
+stream, `test_channels.py` pins the channels' start and release order,
+`test_error_codes.py` pins the error codes, and `test_repo_encoding.py` pins
+the encoding check. `tests/test_suites.py` runs the three script-style
+suites above as subprocesses and turns their output into pytest results.
 
 `mcp_client.py` is the real acceptance test — it asserts the server advertises all
 18 tools, that the registry and `tools/list` agree, that every tool carries

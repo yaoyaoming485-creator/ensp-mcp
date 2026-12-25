@@ -195,6 +195,17 @@ look for a re-introduced "connect and close" probe.
 means the guest is dying (VPORT or VRP exited), not that the VRP refused. Check
 the lab log for a restart first.
 
+**A command that is not echoed may have run anyway.** The echo is the only
+proof that a command did *not* reach the CLI, so the console retries a command
+it cannot see the echo of - up to three times. That is the right trade for a
+command the boot banner ate, and the wrong one for a command that is not
+idempotent: `reboot`, `reset`, a write to flash, a cleared configuration.
+Before replaying such a command, look at the console
+(`display version`, `display current-configuration`) and decide from what the
+device says, not from the error the tool gave you. The error codes say which
+fault it was: `console_echo_missing` (the console answered, without the echo),
+`console_timeout` (the console went quiet), `console_unreachable` (it closed).
+
 ### 4.4 Every interface is `down/down`
 
 Writing an interface table that disagrees with the guest's board makes
