@@ -27,6 +27,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .errors import ProtocolError
+
 CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
 #: VirtualBox writes its output in the console's code page, not in UTF-8.
@@ -52,7 +54,7 @@ VBOX_PROCESS_NAMES = frozenset(
 )
 
 
-class VBoxError(RuntimeError):
+class VBoxError(ProtocolError, RuntimeError):
     pass
 
 

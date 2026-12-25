@@ -1,4 +1,4 @@
-﻿"""Background supervisor for a lab.
+"""Background supervisor for a lab.
 
 The guests power themselves off as soon as the agentd control socket closes,
 so the drivers have to outlive the command that started the lab.  This module

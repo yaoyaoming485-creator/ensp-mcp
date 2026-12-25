@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 
 from .agentd import (AGENTD_CONTROL_PORT, CONTROL_CODES, MediaServer,
                      SerialPipeServer, build_handshake_reply)
+from .errors import ProtocolErrorCode
 from .lab import LOCAL_PORT_BASE
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -348,6 +349,10 @@ class HostDevice:
     events: list[str] = field(default_factory=list)
     ready: threading.Event = field(default_factory=threading.Event)
     failed: str = ""
+    #: which of the guest's channels gave up, when the failure names one.
+    #: ``None`` means the failure is not one of the protocol faults - the
+    #: device simply did not come up.
+    failed_code: ProtocolErrorCode | None = None
     #: when the control channel was last tried
     last_try: float = 0.0
     #: relays the VRP's interface traffic to the linked devices
@@ -357,6 +362,17 @@ class HostDevice:
     def log(self, msg: str) -> None:
         if self.opts.verbose:
             print(f"[{time.strftime('%H:%M:%S')}] {self.log_prefix}{msg}", flush=True)
+
+    def _fail(self, reason: str,
+              code: ProtocolErrorCode | None = None) -> str:
+        """Record why the device did not come up, and say so.
+
+        The reason stays the plain sentence it was; the code says which of the
+        guest's channels gave up, when it is one of the protocol faults.
+        """
+        self.failed = reason
+        self.failed_code = code
+        return reason
 
     def _agent_target(self) -> tuple[str, int]:
         """Where the host reaches the guest's agentd control channel.
@@ -447,7 +463,16 @@ class HostDevice:
                     if chunk:
                         printable = sum(1 for b in chunk if 32 <= b < 127 or b in (9, 10, 13))
                         if printable > len(chunk) * 0.5:
-                            self.log(f"pipe RX| {chunk.decode('ascii', 'replace')!r}")
+                            text = chunk.decode("ascii", "replace")
+                            self.log(f"pipe RX| {text!r}")
+                            if "Invalid key" in text:
+                                # the guest did not accept the reply: the
+                                # challenge we echoed back is not the one it sent
+                                self._fail(
+                                    "the guest rejected the handshake reply "
+                                    "('Invalid key.') - the challenge was not "
+                                    "echoed back verbatim",
+                                    ProtocolErrorCode.HANDSHAKE_CHALLENGE_MISMATCH)
                         else:
                             self.log(f"pipe RX HEX| {chunk[:48].hex(' ')}")
             except Exception as exc:  # noqa: BLE001
@@ -589,7 +614,8 @@ class HostDevice:
             if not self._serial_ready.wait(300):
                 if self._stop.is_set():
                     return
-                self.failed = "the guest never completed the serial handshake"
+                self._fail("the guest never completed the serial handshake",
+                           ProtocolErrorCode.HANDSHAKE_CHALLENGE_MISMATCH)
                 self.ready.set()
                 return
             # The guest's address is a moment old - resolve it before the
@@ -628,7 +654,8 @@ class HostDevice:
                         complained = True
                     time.sleep(0.2)
             if sock is None:
-                self.failed = "the guest never answered on the agentd control port"
+                self._fail("the guest never answered on the agentd control port",
+                           ProtocolErrorCode.CONTROL_DISCONNECTED)
                 self.ready.set()
                 return
             # The control channel is silent once the device is up: agentd only sends
@@ -649,7 +676,8 @@ class HostDevice:
                             continue
                         if not chunk:
                             self.log("control: peer closed")
-                            self.failed = "the guest closed the control connection"
+                            self._fail("the guest closed the control connection",
+                                       ProtocolErrorCode.CONTROL_DISCONNECTED)
                             break
                         buf += chunk
                     if len(buf) < 44:
@@ -668,7 +696,7 @@ class HostDevice:
                 self.log(f"control: {type(exc).__name__}: {exc}")
                 # A failure is *not* a ready device: the supervisor restarts
                 # the machine, so "ready" must stay clear.
-                self.failed = str(exc)
+                self._fail(str(exc), ProtocolErrorCode.CONTROL_DISCONNECTED)
             finally:
                 try:
                     sock.close()
@@ -711,6 +739,7 @@ class HostDevice:
         """
         self.ready.clear()
         self.failed = ""
+        self.failed_code = None
         self.events.clear()
         self.last_try = 0.0
         self.control_up.clear()

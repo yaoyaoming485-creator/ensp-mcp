@@ -55,6 +55,8 @@ import struct
 import time
 from pathlib import Path
 
+from .errors import ProtocolError, ProtocolErrorCode
+
 # ------------------------------------------------------------------ guest --
 
 AGENTD_CONTROL_PORT = 56789
@@ -100,11 +102,17 @@ PROMPT_MARK = "<Huawei>"
 MORE_MARK = "-- More --"
 
 
-class AgentdError(RuntimeError):
-    """Raised when the guest agent refuses or misbehaves."""
+class AgentdError(ProtocolError, RuntimeError):
+    """Raised when the guest agent refuses or misbehaves.
+
+    ``RuntimeError`` is still in the MRO, so the ``except RuntimeError`` that
+    the callers have always used still catches it.  The code says which of
+    the guest's channels gave up: the handshake, the control channel or the
+    media server.
+    """
 
 
-class VrpConsoleError(RuntimeError):
+class VrpConsoleError(ProtocolError, RuntimeError):
     """Raised when the VRP console service is unreachable."""
 
 
@@ -210,7 +218,10 @@ def build_handshake_reply(challenge: bytes,
     byte-swapped value (2000 -> 53255).
     """
     if len(challenge) != 4:
-        raise AgentdError(f"challenge must be 4 bytes, got {len(challenge)}")
+        # a challenge that cannot be echoed back verbatim is one the guest
+        # will answer with "Invalid key."
+        raise AgentdError(f"challenge must be 4 bytes, got {len(challenge)}",
+                          ProtocolErrorCode.HANDSHAKE_CHALLENGE_MISMATCH)
     if len(device_id) != 37:
         raise AgentdError(f"device id must be 37 bytes, got {len(device_id)}")
     a = bytearray(28)
@@ -255,7 +266,8 @@ class MediaServer:
         try:
             conn, peer = self.sock.accept()
         except socket.timeout as exc:
-            raise AgentdError("guest did not connect to the media server") from exc
+            raise AgentdError("guest did not connect to the media server",
+                              ProtocolErrorCode.MEDIA_CALLBACK_TIMEOUT) from exc
         conn.settimeout(2.0)
         return conn, peer
 
@@ -417,7 +429,8 @@ class VrpConsole:
             return self
         raise VrpConsoleError(
             f"cannot reach VRP console at {self.guest_ip}:{self.port} "
-            f"after {self.connect_retries} attempts: {last}")
+            f"after {self.connect_retries} attempts: {last}",
+            ProtocolErrorCode.CONSOLE_UNREACHABLE)
 
     def close(self) -> None:
         if self.sock is not None:
@@ -458,7 +471,8 @@ class VrpConsole:
 
     def send(self, text: str) -> None:
         if self.sock is None:
-            raise VrpConsoleError("console not connected")
+            raise VrpConsoleError("console not connected",
+                                  ProtocolErrorCode.CONSOLE_UNREACHABLE)
         self.sock.sendall(text.encode("utf-8"))
 
     def command(self, cmd: str, wait: float = 1.5) -> str:
@@ -476,7 +490,8 @@ class VrpConsole:
         prompt shows up, and the key is pressed again if it is still there.
         """
         if self.sock is None:
-            raise VrpConsoleError("console not connected")
+            raise VrpConsoleError("console not connected",
+                                  ProtocolErrorCode.CONSOLE_UNREACHABLE)
         out = self._drain(0.5)
         tail = out
         end = time.time() + seconds
@@ -519,29 +534,42 @@ class VrpConsole:
         if not self._ready:
             self.wake()
 
-    def _drain_until_prompt(self, seconds: float) -> str:
+    def _drain_until_prompt(self, seconds: float) -> tuple[str, bool]:
         """Read until the VRP prompt reappears, or the window expires.
 
         VRP echoes the command, prints its output and then the prompt again.
         Waiting for the prompt is far more reliable than a fixed sleep: a
         'display' of a big table can take much longer than a short command.
+
+        Returns the output and whether the prompt came back.  The two are
+        different faults: a prompt that never came back means the console
+        went quiet, while a prompt that came back without the echo means the
+        command did not reach the CLI.
         """
         out = ""
+        got_prompt = False
         end = time.time() + seconds
         while time.time() < end:
             out += self._drain(0.3)
             # the prompt is the last non-empty line we have seen
             lines = [ln for ln in out.splitlines() if ln.strip()]
             if lines and _is_prompt(lines[-1]):
+                got_prompt = True
                 break
-        return out
+        return out, got_prompt
 
-    def _execute(self, cmd: str, wait: float, until_prompt: bool) -> str:
+    def _execute(self, cmd: str, wait: float, until_prompt: bool) -> tuple[str, bool | None]:
+        """Run a command and return its output and whether the prompt came back.
+
+        The second value is ``None`` when the caller did not wait for a
+        prompt at all, so it cannot be told apart from a prompt that did come
+        back.
+        """
         text = cmd.rstrip("\r\n")
         self.send(text + "\r\n")
         if until_prompt:
             return self._drain_until_prompt(max(wait, self.min_prompt_wait))
-        return self._drain(wait)
+        return self._drain(wait), None
 
     def exec_one(self, cmd: str, wait: float = 1.5, until_prompt: bool = True,
                  verify: bool = True, attempts: int = 3) -> str:
@@ -561,7 +589,7 @@ class VrpConsole:
         """
         self.ensure_ready()
         text = cmd.rstrip("\r\n")
-        out = self._execute(cmd, wait, until_prompt)
+        out, got_prompt = self._execute(cmd, wait, until_prompt)
         if not verify:
             return out
         for attempt in range(1, max(1, attempts) + 1):
@@ -578,11 +606,21 @@ class VrpConsole:
             elif attempt >= max(1, attempts):
                 break
             time.sleep(0.4)
-            out = self._execute(cmd, wait, until_prompt)
+            out, got_prompt = self._execute(cmd, wait, until_prompt)
+        if got_prompt is False:
+            # the console went quiet: it never came back to a prompt, so the
+            # command may or may not have run - that is a different fault from
+            # a console that answered but did not echo
+            window = max(wait, self.min_prompt_wait)
+            raise VrpConsoleError(
+                f"command {cmd!r} got no answer from {self.guest_ip} within "
+                f"{window:.0f}s - the console never came back to a prompt",
+                ProtocolErrorCode.CONSOLE_TIMEOUT)
         raise VrpConsoleError(
             f"command {cmd!r} was not executed by {self.guest_ip} "
             f"(the console did not echo it after {attempts} attempts); the device "
-            f"is not accepting input on {self.guest_ip}:{self.port}"
+            f"is not accepting input on {self.guest_ip}:{self.port}",
+            ProtocolErrorCode.CONSOLE_ECHO_MISSING
         )
 
     def run(self, commands: list[str], wait: float = 1.5,
@@ -753,9 +791,11 @@ def control_handshake(guest_ip: str, device_id: bytes = DEFAULT_DEVICE_ID,
         raise AgentdError(
             f"control connect to {guest_ip} timed out - another client (the "
             "eNSP client, or this project's own lab supervisor) may already "
-            "hold the agentd control session") from exc
+            "hold the agentd control session",
+            ProtocolErrorCode.CONTROL_DISCONNECTED) from exc
     except OSError as exc:
-        raise AgentdError(f"control connect to {guest_ip}: {exc}") from exc
+        raise AgentdError(f"control connect to {guest_ip}: {exc}",
+                          ProtocolErrorCode.CONTROL_DISCONNECTED) from exc
     events: list[str] = []
     buf = b""
     try:
@@ -768,9 +808,11 @@ def control_handshake(guest_ip: str, device_id: bytes = DEFAULT_DEVICE_ID,
                     raise AgentdError(
                         f"no control frame from {guest_ip} within {timeout}s - "
                         "another client (the eNSP client) may already hold the "
-                        "agentd control session") from exc
+                        "agentd control session",
+                        ProtocolErrorCode.CONTROL_DISCONNECTED) from exc
                 if not chunk:
-                    raise AgentdError("control socket closed by the guest")
+                    raise AgentdError("control socket closed by the guest",
+                                      ProtocolErrorCode.CONTROL_DISCONNECTED)
                 buf += chunk
             frame, buf = buf[:44], buf[44:]
             code = struct.unpack(">I", frame[0:4])[0]

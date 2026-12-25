@@ -37,6 +37,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from . import agentd, topo, vbox
+from .errors import ProtocolError, ProtocolErrorCode
 
 DEFAULT_SUBNET = "192.168.56"
 DEFAULT_HOST_IP = "192.168.56.1"
@@ -107,7 +108,7 @@ def _difference_disk(base: Path) -> Path:
     return base
 
 
-class LabError(RuntimeError):
+class LabError(ProtocolError, RuntimeError):
     """Raised when a lab operation cannot be completed."""
 
 
@@ -359,7 +360,8 @@ class Lab:
         if not parsed.get("loads_in_ensp", True):
             raise LabError(
                 f"{topo_src} is not loadable by eNSP (encoding={parsed.get('encoding')}, "
-                f"has_bom={parsed.get('has_bom')}) - rewrite it as UTF-8 without BOM")
+                f"has_bom={parsed.get('has_bom')}) - rewrite it as UTF-8 without BOM",
+                ProtocolErrorCode.TOPO_INVALID_ENCODING)
 
         lab = cls(name=name, root=root, topo_path=topo_dst,
                   subnet=subnet, host_ip=host_ip, nic_mode=nic_mode)

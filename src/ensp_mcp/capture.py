@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Iterator
 
 from . import vbox
+from .errors import ProtocolError
 
 # --------------------------------------------------------------- pcap magic --
 
@@ -62,7 +63,7 @@ PROTO_NAMES = {1: "ICMP", 2: "IGMP", 6: "TCP", 17: "UDP", 47: "GRE",
                89: "OSPF", 103: "PIM", 112: "VRRP"}
 
 
-class CaptureError(RuntimeError):
+class CaptureError(ProtocolError, RuntimeError):
     """Raised when a capture cannot be taken."""
 
 

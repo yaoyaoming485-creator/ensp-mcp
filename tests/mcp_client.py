@@ -192,6 +192,8 @@ try:
             meta_ok.append(f"{name}: requires differ")
         if (meta.get("error_codes") or []) != spec.get("error_codes", []):
             meta_ok.append(f"{name}: error_codes differ")
+        if (meta.get("protocol_codes") or []) != spec.get("protocol_codes", []):
+            meta_ok.append(f"{name}: protocol_codes differ")
         for req in meta.get("requires") or []:
             if not req.get("id") or not req.get("error_code") or not req.get("remedy"):
                 meta_ok.append(f"{name}: an incomplete requirement")

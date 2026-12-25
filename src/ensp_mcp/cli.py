@@ -35,14 +35,23 @@ import sys
 import time
 from pathlib import Path
 
-from . import agentd, lab as labmod, models, topo, vbox
+from . import agentd, errors, lab as labmod, models, topo, vbox
 
 
 def _print_json(data) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
-def _die(msg: str) -> int:
+def _die(msg: str, exc: BaseException | None = None) -> int:
+    """The error line.
+
+    With an exception that carries a protocol code, the code comes first:
+    ``error: [console_echo_missing] the reason``.  Without one the line is
+    what it always was, ``error: the reason``.
+    """
+    if exc is not None:
+        code, reason = errors.describe(exc)
+        msg = f"[{code.value}] {reason}" if code is not None else reason
     print(f"error: {msg}", file=sys.stderr)
     return 1
 
@@ -284,12 +293,12 @@ def cmd_dev_exec(args) -> int:
     try:
         guest = _resolve_guest(args)
     except labmod.LabError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     try:
         with agentd.VrpConsole(guest) as con:
             out = con.run(commands, wait=args.wait)
     except agentd.VrpConsoleError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     if args.raw:
         sys.stdout.write(out)
     else:
@@ -301,11 +310,11 @@ def cmd_dev_shell(args) -> int:
     try:
         guest = _resolve_guest(args)
     except labmod.LabError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     try:
         con = agentd.VrpConsole(guest).connect()
     except agentd.VrpConsoleError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     with con:
         if con.banner.strip():
             print(con.banner.rstrip())
@@ -323,7 +332,7 @@ def cmd_dev_shell(args) -> int:
             try:
                 sys.stdout.write(con.exec_one(line, wait=15.0))
             except agentd.VrpConsoleError as exc:
-                print(f"error: {exc}", file=sys.stderr)
+                print(f"error: {errors.format_line(exc)}", file=sys.stderr)
             sys.stdout.flush()
     return 0
 
@@ -396,7 +405,7 @@ def cmd_open(args) -> int:
     try:
         info = vbox.launch_ensp(args.path or None, wait=args.wait)
     except vbox.VBoxError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     info["ok"] = True
     if args.json:
         _print_json(info)
@@ -413,7 +422,7 @@ def cmd_handshake(args) -> int:
     try:
         result = agentd.control_handshake(args.guest_ip, timeout=args.timeout)
     except agentd.AgentdError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     result["ok"] = True
     _print_json(result)
     return 0
@@ -590,15 +599,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.func(args)
     except labmod.LabError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     except vbox.VBoxError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     except agentd.AgentdError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     except agentd.VrpConsoleError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
+    except topo.TopoError as exc:
+        # a spec that cannot produce a valid topology: it names the code
+        return _die(str(exc), exc)
+    except json.JSONDecodeError as exc:
+        return _die(f"the file is not valid JSON: {exc}")
     except FileNotFoundError as exc:
-        return _die(str(exc))
+        return _die(str(exc), exc)
     except KeyboardInterrupt:
         print()
         return 130

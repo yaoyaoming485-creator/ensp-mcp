@@ -16,6 +16,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from .errors import ProtocolErrorCode
+
 
 @dataclass(frozen=True)
 class Requirement:
@@ -58,6 +60,10 @@ class ToolSpec:
     returns: str
     requires: tuple[Requirement, ...] = ()
     error_codes: tuple[str, ...] = ()
+    #: the protocol error codes this tool can report.  They are a different
+    #: thing from ``error_codes``: those say *what the caller was doing*, these
+    #: say *what went wrong between the host and the guest*.
+    protocol_codes: tuple[ProtocolErrorCode, ...] = ()
     notes: tuple[str, ...] = ()
 
     def as_dict(self) -> dict:
@@ -68,6 +74,7 @@ class ToolSpec:
             "returns": self.returns,
             "requires": [r.as_dict() for r in self.requires],
             "error_codes": list(self.error_codes),
+            "protocol_codes": [c.value for c in self.protocol_codes],
             "notes": list(self.notes),
         }
 
@@ -79,6 +86,7 @@ class ToolSpec:
             "returns": self.returns,
             "requires": [r.as_dict() for r in self.requires],
             "error_codes": list(self.error_codes),
+            "protocol_codes": [c.value for c in self.protocol_codes],
             "notes": list(self.notes),
         }
 
@@ -170,6 +178,10 @@ TOOLS: tuple[ToolSpec, ...] = (
         summary="Write a .topo file from a spec.",
         returns="JSON with the path, size, encoding and the validation report.",
         error_codes=("topo_invalid", "topo_write_failed"),
+        protocol_codes=(
+            ProtocolErrorCode.TOPO_INVALID_ENCODING,
+            ProtocolErrorCode.TOPO_INDEX_OUT_OF_RANGE,
+        ),
     ),
     ToolSpec(
         name="ensp_read_topology",
@@ -177,12 +189,20 @@ TOOLS: tuple[ToolSpec, ...] = (
         summary="Parse a .topo file into JSON.",
         returns="JSON with the devices, links, labels and boxes.",
         error_codes=("topo_not_found", "topo_unreadable"),
+        protocol_codes=(ProtocolErrorCode.TOPO_INVALID_ENCODING,),
+        notes=("A file that is not UTF-8 without a BOM parses, but eNSP "
+               "shows zero devices in it: the report says so in "
+               "loads_in_ensp and names the code in protocol_code."),
     ),
     ToolSpec(
         name="ensp_validate_topology",
         category="topology",
         summary="Check a topology spec without writing anything.",
         returns="JSON with the problems and the warnings.",
+        protocol_codes=(
+            ProtocolErrorCode.TOPO_INVALID_ENCODING,
+            ProtocolErrorCode.TOPO_INDEX_OUT_OF_RANGE,
+        ),
     ),
     ToolSpec(
         name="ensp_open_topology",
@@ -222,6 +242,7 @@ TOOLS: tuple[ToolSpec, ...] = (
                      "device_needs_ensp_client", "vm_protected",
                      "device_start_failed", "lab_create_failed",
                      "lab_not_found", "lab_ports_in_use"),
+        protocol_codes=(ProtocolErrorCode.TOPO_INVALID_ENCODING,),
         notes=("With lab_root the project's own lab supervisor is started "
                "instead, which is what brings a device up with a working "
                "console and an address. With topo_path as well, a lab is "
@@ -251,6 +272,7 @@ TOOLS: tuple[ToolSpec, ...] = (
         summary="Shut down the ports of a lab that no link uses.",
         returns="JSON with the ports that were shut, per device.",
         error_codes=("lab_not_found",),
+        protocol_codes=(ProtocolErrorCode.CONSOLE_UNREACHABLE,),
         notes=("A port with no peer keeps announcing itself on the console, "
                "and that noise splits the commands that are being typed - the "
                "router then reads half of one and rejects it."),
@@ -293,6 +315,11 @@ TOOLS: tuple[ToolSpec, ...] = (
         error_codes=("no_commands_given", "console_held_by_ensp_client",
                      "console_held_by_other_client", "device_unreachable",
                      "console_no_echo"),
+        protocol_codes=(
+            ProtocolErrorCode.CONSOLE_UNREACHABLE,
+            ProtocolErrorCode.CONSOLE_ECHO_MISSING,
+            ProtocolErrorCode.CONSOLE_TIMEOUT,
+        ),
     ),
     ToolSpec(
         name="ensp_vrp_agent_handshake",
@@ -300,6 +327,7 @@ TOOLS: tuple[ToolSpec, ...] = (
         summary="Run the guest agentd control handshake and report what it said.",
         returns="JSON with the events the guest sent.",
         error_codes=("device_unreachable", "agentd_busy"),
+        protocol_codes=(ProtocolErrorCode.CONTROL_DISCONNECTED,),
     ),
     ToolSpec(
         name="ensp_console_screen",
@@ -360,6 +388,12 @@ def meta_for(name: str) -> dict:
 def error_codes(name: str) -> tuple[str, ...]:
     spec = BY_NAME.get(name)
     return spec.error_codes if spec else ()
+
+
+def protocol_codes(name: str) -> tuple[ProtocolErrorCode, ...]:
+    """The protocol error codes a tool can report."""
+    spec = BY_NAME.get(name)
+    return spec.protocol_codes if spec else ()
 
 
 def as_dict() -> dict:

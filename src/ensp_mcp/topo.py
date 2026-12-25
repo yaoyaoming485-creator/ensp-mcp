@@ -30,6 +30,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape, quoteattr
 
 from . import models
+from .errors import ProtocolError, ProtocolErrorCode
 
 TOPO_VERSION = "1.3.00.100"
 
@@ -72,8 +73,12 @@ ORIGIN_Y = 250
 ROW_WRAP_PX = 1600
 
 
-class TopoError(ValueError):
-    """Raised for a spec that cannot produce a valid topology."""
+class TopoError(ProtocolError, ValueError):
+    """Raised for a spec that cannot produce a valid topology.
+
+    ``ValueError`` is still in the MRO, so the ``except ValueError`` the
+    callers have always used still catches it.
+    """
 
 
 def new_uuid() -> str:
@@ -117,7 +122,8 @@ def _port_index(model: models.Model, spec: dict, key_int: str, key_name: str, de
     if idx < 0 or idx >= model.port_count:
         raise TopoError(
             f"{dev_name} ({model.name}) interface index {idx} out of range "
-            f"(model has {model.port_count} interfaces)"
+            f"(model has {model.port_count} interfaces)",
+            ProtocolErrorCode.TOPO_INDEX_OUT_OF_RANGE
         )
     return idx
 
@@ -299,7 +305,9 @@ def write(
     generators emit it; eNSP silently loads such a file as zero devices.
     """
     if encoding not in ENCODINGS:
-        raise TopoError(f"unsupported encoding {encoding!r}; choose one of {', '.join(ENCODINGS)}")
+        raise TopoError(
+            f"unsupported encoding {encoding!r}; choose one of {', '.join(ENCODINGS)}",
+            ProtocolErrorCode.TOPO_INVALID_ENCODING)
     path = Path(out_path)
     if path.suffix.lower() != ".topo":
         path = path.with_suffix(".topo")
@@ -410,17 +418,22 @@ def read(path: str | Path) -> dict:
                 "color": _as_int(s.get("color")),
             }
         )
-    return {
+    # eNSP loads a UTF-16 topology without any error and shows zero devices.
+    loads_in_ensp = encoding == "utf-8" and not has_bom
+    out = {
         "version": root.get("version"),
         "encoding": encoding,
         "has_bom": has_bom,
-        # eNSP loads a UTF-16 topology without any error and shows zero devices.
-        "loads_in_ensp": encoding == "utf-8" and not has_bom,
+        "loads_in_ensp": loads_in_ensp,
         "devices": devices,
         "links": links,
         "labels": labels,
         "boxes": boxes,
     }
+    if not loads_in_ensp:
+        # the file parses, but eNSP will not show a single device in it
+        out["protocol_code"] = ProtocolErrorCode.TOPO_INVALID_ENCODING.value
+    return out
 
 
 def _if_at(device: dict, index: str | None) -> str | None:
@@ -440,7 +453,12 @@ def validate(spec: dict) -> dict:
     try:
         xml = build(spec)
     except TopoError as exc:
-        return {"ok": False, "problems": [str(exc)], "warnings": []}
+        report = {"ok": False, "problems": [str(exc)], "warnings": []}
+        if exc.code is not None:
+            # the spec is wrong in a way the protocol module names - the
+            # caller gets the code, not only the sentence
+            report["protocol_code"] = exc.code.value
+        return report
     except Exception as exc:  # noqa: BLE001 - surfaced to the caller as a problem
         return {"ok": False, "problems": [f"{type(exc).__name__}: {exc}"], "warnings": []}
 

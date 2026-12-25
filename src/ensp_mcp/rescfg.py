@@ -30,8 +30,10 @@ import subprocess
 import time
 from pathlib import Path
 
+from .errors import ProtocolError
 
-class ResourceCfgError(RuntimeError):
+
+class ResourceCfgError(ProtocolError, RuntimeError):
     pass
 
 

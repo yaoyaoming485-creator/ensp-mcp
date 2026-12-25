@@ -43,6 +43,7 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer, Image
 
 from . import agentd, capture, console, models, occupancy, registry, topo, vbox
+from .errors import ProtocolErrorCode, describe
 
 mcp = MCPServer("ensp")
 
@@ -62,20 +63,39 @@ def _resolve_out(path: str | None, spec: dict) -> Path:
 
 
 def _fail(code: str, message: str, hint: str = "", action: Any = None,
-          **extra: Any) -> str:
+          protocol_code: ProtocolErrorCode | None = None, **extra: Any) -> str:
     """The one shape every failure takes.
 
     ``error_code`` is the stable, machine-readable part; ``error`` is the
     sentence a human reads; ``hint`` says what to do about it; ``action`` is
     the structured thing to do, when there is one.
+
+    ``protocol_code`` is the fault of the guest protocol itself, when the
+    failure is one of the eight the protocol module names.  It is a *second*
+    field on purpose: ``error_code`` says what the caller was doing and does
+    not change, so the callers that switch on it keep working.
     """
     payload: dict[str, Any] = {"ok": False, "error_code": code, "error": message}
+    if protocol_code is not None:
+        payload["protocol_code"] = protocol_code.value
     if hint:
         payload["hint"] = hint
     if action is not None:
         payload["action"] = action
     payload.update(extra)
     return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _fail_exc(code: str, exc: BaseException, message: str | None = None,
+              hint: str = "", action: Any = None, **extra: Any) -> str:
+    """A failure whose protocol code comes from the exception.
+
+    ``message`` overrides the reason; by default the exception's own text is
+    used, exactly as the callers that wrote ``str(exc)`` had it.
+    """
+    protocol_code, reason = describe(exc)
+    return _fail(code, message if message is not None else reason,
+                 hint, action, protocol_code, **extra)
 
 
 def _console_answers(guest_ip: str) -> bool:
@@ -161,8 +181,8 @@ def ensp_create_topology(spec: dict, out_path: str = "", version: str = "", enco
     try:
         path = topo.write(spec, _resolve_out(out_path, spec), version=version or None, encoding=encoding)
     except topo.TopoError as exc:
-        return _fail("topo_invalid", str(exc),
-                     hint="Fix the spec and write the topology again.")
+        return _fail_exc("topo_invalid", exc,
+                         hint="Fix the spec and write the topology again.")
     except OSError as exc:
         return _fail("topo_write_failed", f"{type(exc).__name__}: {exc}",
                      hint="Check that the destination directory exists and is writable.")
@@ -601,9 +621,10 @@ def ensp_start_devices(devices: list[str] = [], lab_root: str = "",
                 created = labmod.Lab.create(root.name or "lab", root, topo_path,
                                             like_ensp=like_ensp)
             except Exception as exc:  # noqa: BLE001
-                return _fail("lab_create_failed", f"{type(exc).__name__}: {exc}",
-                             hint="The topology could not be turned into a lab; "
-                                  "check the path and the file.")
+                return _fail_exc("lab_create_failed", exc,
+                                 message=f"{type(exc).__name__}: {exc}",
+                                 hint="The topology could not be turned into a lab; "
+                                      "check the path and the file.")
         try:
             lab = labmod.Lab.load(lab_root)
         except Exception as exc:  # noqa: BLE001
@@ -1097,17 +1118,17 @@ def ensp_vrp_command(guest_ip: str, commands: list[str], wait: float = 1.5) -> s
                          hint=occ.get("hint", ""), action=occ.get("action"),
                          occupancy=occ, detail=message)
         if "cannot reach VRP console" in message:
-            return _fail("device_unreachable", message,
-                         hint=("The device did not answer on its console port. "
-                               "Start it (ensp_start_devices) and give the guest "
-                               "a minute to boot."),
+            return _fail_exc("device_unreachable", exc, message=message,
+                             hint=("The device did not answer on its console port. "
+                                   "Start it (ensp_start_devices) and give the guest "
+                                   "a minute to boot."),
+                             occupancy=occ)
+        return _fail_exc("console_no_echo", exc, message=message,
+                         hint=("The console accepted the connection but did not echo "
+                               "the command, so the device is not accepting input. "
+                               "It may still be booting, or another client may hold "
+                               "the session."),
                          occupancy=occ)
-        return _fail("console_no_echo", message,
-                     hint=("The console accepted the connection but did not echo "
-                           "the command, so the device is not accepting input. "
-                           "It may still be booting, or another client may hold "
-                           "the session."),
-                     occupancy=occ)
     return json.dumps({
         "ok": True,
         "guest_ip": guest_ip,
@@ -1137,12 +1158,12 @@ def ensp_vrp_agent_handshake(guest_ip: str, timeout: float = 10.0) -> str:
     except agentd.AgentdError as exc:
         message = str(exc)
         if "may already hold" in message or "timed out" in message:
-            return _fail("agentd_busy", message,
-                         hint=("The eNSP client holds this device's agentd "
-                               "control session; the socket serves one client "
-                               "at a time."))
-        return _fail("device_unreachable", message,
-                     hint="Is the device up? ensp_vrp_list_devices lists them.")
+            return _fail_exc("agentd_busy", exc, message=message,
+                             hint=("The eNSP client holds this device's agentd "
+                                   "control session; the socket serves one client "
+                                   "at a time."))
+        return _fail_exc("device_unreachable", exc, message=message,
+                         hint="Is the device up? ensp_vrp_list_devices lists them.")
     result["ok"] = True
     return json.dumps(result, ensure_ascii=False, indent=2)
 

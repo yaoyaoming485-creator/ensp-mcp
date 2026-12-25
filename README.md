@@ -726,6 +726,71 @@ Time Zone(China-Standard-Time) : UTC-08:00
 <Huawei>
 ```
 
+## Error codes
+
+`src/ensp_mcp/errors.py` holds one vocabulary for the faults of the guest
+protocol.  The tools used to answer a failure with a free-text sentence and,
+in the MCP tools, with an `error_code` that says *what the caller was doing*
+(`topo_invalid`, `console_no_echo`, `device_unreachable`).  That says nothing
+about *what went wrong between the host and the guest*, and the same fault
+reached the caller under different names depending on which tool noticed it
+first.
+
+A protocol code names the fault itself, so the same failure carries the same
+code wherever it is caught:
+
+| Code | What happened |
+| --- | --- |
+| `handshake_challenge_mismatch` | the serial handshake did not go through: the challenge was not echoed back verbatim (the guest answers "Invalid key.") or never arrived |
+| `control_disconnected` | the control channel (guest TCP 56789) is gone - the guest closed it, or it never answered on it |
+| `media_callback_timeout` | the guest never called the media server back, or the call did not come in time |
+| `console_unreachable` | the VRP console (guest TCP 40000) could not be reached at all |
+| `console_echo_missing` | the console took the connection but never echoed the command, so the command cannot be shown to have run |
+| `console_timeout` | the console was reached, but the answer did not arrive in time |
+| `topo_invalid_encoding` | the topology file is not UTF-8 without a BOM - eNSP reads such a file as zero devices, with no error at all |
+| `topo_index_out_of_range` | the topology asks for an interface the device model does not have |
+
+### How they reach the caller
+
+The code is a **second** field, next to the one that was already there.  The
+tool-level `error_code` does not change, so a caller that switches on it keeps
+working:
+
+```json
+{
+  "ok": false,
+  "error_code": "device_unreachable",
+  "protocol_code": "console_unreachable",
+  "error": "cannot reach VRP console at 192.168.56.2:40000 after 4 attempts: ...",
+  "hint": "The device did not answer on its console port. ..."
+}
+```
+
+On the command line the code comes first:
+
+```console
+$ enspctl run R1 "display version"
+error: [console_echo_missing] command 'display version' was not executed by 192.168.56.2 ...
+```
+
+`ensp_tool_registry` lists the protocol codes each tool can report, so an
+agent can check them before it calls.
+
+### Backward compatibility
+
+The exception classes that already existed are **not** removed and **not**
+renamed.  They now inherit `ProtocolError` *in addition to* the base class
+they had, so `except RuntimeError` and `except ValueError` still catch them
+and `str(exc)` still says what it said before:
+
+```python
+class AgentdError(ProtocolError, RuntimeError): ...
+class TopoError(ProtocolError, ValueError): ...
+```
+
+An exception carries a code only when the fault really is one of the eight.
+Everything else keeps `code = None` and is reported exactly as before.
+
 ## Verification
 
 Three suites, all green:

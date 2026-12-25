@@ -20,6 +20,7 @@ import time
 from pathlib import Path
 
 from . import vbox
+from .errors import ProtocolError
 
 # Set-1 make/break scancodes. Extended keys carry a 0xE0 prefix.
 _KEYS: dict[str, list[str]] = {
@@ -67,7 +68,7 @@ _KEYS: dict[str, list[str]] = {
 KEY_NAMES = tuple(sorted(_KEYS))
 
 
-class ConsoleError(RuntimeError):
+class ConsoleError(ProtocolError, RuntimeError):
     pass
 
 
