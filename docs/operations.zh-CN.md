@@ -245,6 +245,53 @@ VRP 退了），不是 VRP 拒绝。先看 lab 日志里有没有重启记录。
    只有 4 字节说明该口还在控制态；出现 `longer` 才是真的在转发帧
 4. `udp relay: ... N orphaned` 说明该口没有对端，帧被丢弃 —— 正常（没有链路的接口）
 
+### 4.7 MCP server 跑的是它启动时那份代码
+
+`ensp-mcp` 是个**常驻进程**：客户端启动它一次，它就在整个会话里活着。磁盘上的
+文件变了它**不会**重新加载，所以 `src/ensp_mcp/` 下的改动在重启进程之前不生效。
+
+**问服务器它现在跑的是哪份代码。** 答案在 JSON-RPC 的 `tools/list` 里：
+
+```console
+$ uv run python scripts/probe_mcp_tools.py            # 全部工具
+$ uv run python scripts/probe_mcp_tools.py ensp_vrp_command
+```
+
+里面有两处值得看：**description** 是函数自己的 docstring，所以它显示的是代码
+自带的说明；**`_meta`** 带着注册表的元数据 —— 前置条件、错误码、以及这个工具
+可能报出的协议码。
+
+**不要**拿会话早期缓存下来的工具目录来判断。那个目录保留的是它第一次看到
+的文本，会把已经被替换掉的旧版本的描述照原样端给你，让你以为改动没生效。
+只有服务器自己说了算。
+
+**怎么重启。** 这个 server 是两个进程 —— 启动器
+（`.venv\Scripts\python.exe -m ensp_mcp`）和它拉起来的解释器 —— 两个都得干掉：
+
+```powershell
+Get-CimInstance Win32_Process -Filter "name='python.exe'" |
+  Where-Object { $_.CommandLine -like '*ensp_mcp*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+```
+
+客户端会在下一次调用时重新拉起它。之后要确认旧的真的走了、也没留下任何东西：
+
+```powershell
+# server 又能应答了
+enspctl status
+
+# 没有残留进程
+Get-CimInstance Win32_Process -Filter "name='python.exe'" |
+  Where-Object { $_.CommandLine -like '*ensp_mcp*' }
+
+# 没有残留的控制台端口监听
+Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+  Where-Object { $_.LocalPort -in 40000, 40001, 40002 }
+```
+
+活下来的进程还在跑旧代码，活下来的 socket 还占着控制台会话 —— 哪一个都会让
+下一次调用表现得像改动没生效。
+
 ---
 
 ## 5. 不要做的事

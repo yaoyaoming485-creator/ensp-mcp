@@ -352,7 +352,7 @@ VBoxManage.exe: error: Failed to open/create the internal network
 
 这时 `enspctl lab create ... --nic nat` 会把设备挂到 VirtualBox 的 NAT 上：
 宿主的每个服务（VRP 控制台、agentd 控制通道、每个接口的流量端口）都用
-`--natpf1` 转发到回环地址上的一个端口，客机侧看到���宿主是 NAT 网关别名
+`--natpf1` 转发到回环地址上的一个端口，客机侧看到的宿主是 NAT 网关别名
 `10.0.2.2`，`resource.cfg` 里的 `dest:` 也会跟着改成它。
 
 ```console

@@ -233,6 +233,61 @@ In this order:
 4. `… orphaned` means that interface has no peer, so its frames are dropped —
    normal for an unlinked port.
 
+### 4.7 The MCP server runs the code it was started with
+
+`ensp-mcp` is a **long-lived process**: the client starts it once and it stays
+up for the session. It does **not** reload the package when the files on disk
+change, so a change under `src/ensp_mcp/` is not live until the process has
+been restarted.
+
+**Ask the server which code it is running.** Its answer is over JSON-RPC, in
+`tools/list`:
+
+```console
+$ uv run python scripts/probe_mcp_tools.py            # every tool
+$ uv run python scripts/probe_mcp_tools.py ensp_vrp_command
+```
+
+Two things are worth reading there: the **description** is the docstring of
+the function, so it shows the code's own documentation, and **`_meta`** carries
+the registry's metadata — the preconditions, the error codes and the protocol
+codes the tool can raise.
+
+Do **not** judge this by a tool catalogue that was cached earlier in the
+session. It keeps the text it saw the first time, so it will happily show the
+description of a version that has since been replaced, and you will conclude
+that the change did not take. The server is the only truth.
+
+**Restarting it.** The server comes in two processes — the launcher
+(`.venv\Scripts\python.exe -m ensp_mcp`) and the interpreter it starts — and
+both have to go:
+
+```powershell
+Get-CimInstance Win32_Process -Filter "name='python.exe'" |
+  Where-Object { $_.CommandLine -like '*ensp_mcp*' } |
+  ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+```
+
+The client starts it again on the next call. Check afterwards that the old one
+is really gone and that it left nothing behind:
+
+```powershell
+# the server answers again
+enspctl status
+
+# no leftover process
+Get-CimInstance Win32_Process -Filter "name='python.exe'" |
+  Where-Object { $_.CommandLine -like '*ensp_mcp*' }
+
+# no leftover listener on the console ports
+Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+  Where-Object { $_.LocalPort -in 40000, 40001, 40002 }
+```
+
+A process that survived still runs the old code, and a socket that survived
+still holds a console session — either one makes the next call behave as if
+the change had not been made.
+
 ---
 
 ## 5. Do not
