@@ -943,12 +943,20 @@ anything else is a **failure**.
 ### The encoding check
 
 `scripts/check_encoding.py` checks that every `.py`, `.md`, `.toml`, `.yml`,
-`.yaml`, `.json` and `.topo` file in the repository is valid UTF-8 and carries
-no BOM. It looks at the bytes and parses nothing.
+`.yaml`, `.json`, `.topo` and `.lock` file in the repository is valid UTF-8 and
+carries no BOM. It looks at the bytes and parses nothing.
 
 A BOM is worth catching: eNSP reads a `.topo` that carries one as a file with
 **zero devices** and no error at all - the same silent failure as the UTF-16
 writer described above. `src/ensp_mcp/supervise.py` did have one.
+
+The check also reports **U+FFFD**, the replacement character. It is valid
+UTF-8, so it slips through a decoder that guessed the wrong codec - and the
+file still reads fine, so nobody notices that a character was lost. Where a
+person wrote the text it is nearly always damage; a `.topo` or a file under
+`evidence/` may carry one on purpose, so those are exempt
+(`REPLACEMENT_CHAR_EXEMPT_EXTENSIONS` and `REPLACEMENT_CHAR_EXEMPT_DIRS` in the
+script).
 
 ## Known limitations
 

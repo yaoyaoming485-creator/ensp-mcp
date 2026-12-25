@@ -8,7 +8,11 @@ worse - the reader fails somewhere far away from the file that caused it.
 
 The check is deliberately dumb: it looks at the bytes, it does not parse the
 file, and it does not care what the file is for.  A BOM is reported, a byte
-sequence that is not valid UTF-8 is reported, and everything else passes.
+sequence that is not valid UTF-8 is reported, and a replacement character is
+reported - the last one because U+FFFD is valid UTF-8 and therefore slips
+through a decoder that guessed wrong, and a file carrying one still reads
+fine, so nobody notices that a character was lost.  The exemptions for it
+are in the constants below.
 
 Run with:  uv run python scripts/check_encoding.py [root]
 """
@@ -53,6 +57,20 @@ EXCLUDED_PATHS = frozenset({
 #: the UTF-8 byte order mark
 UTF8_BOM = b"\xef\xbb\xbf"
 
+#: the replacement character.  It is written as an escape and not as the
+#: character itself: this file is checked by this file.
+REPLACEMENT_CHAR = "\ufffd"
+
+#: Where a replacement character is a *defect*.  It is what a mangled
+#: character turns into when the bytes are decoded with the wrong codec, so
+#: in source, documentation and configuration it is nearly always damage -
+#: and it is damage nobody sees, because the file still decodes.  A topology
+#: file or a captured frame may carry one on purpose, so those are exempt.
+#: Add to these lists when a file legitimately holds one.
+REPLACEMENT_CHAR_EXEMPT_EXTENSIONS = (".topo",)
+REPLACEMENT_CHAR_EXEMPT_DIRS = ("evidence",)
+REPLACEMENT_CHAR_EXEMPT_FILES: tuple[str, ...] = ()
+
 
 def iter_text_files(root: Path,
                     extensions: tuple[str, ...] = TEXT_EXTENSIONS,
@@ -81,10 +99,34 @@ def iter_text_files(root: Path,
                 yield path
 
 
-def check_file(path: Path) -> str | None:
+def _replacement_char_is_a_defect(path: Path, root: Path | None) -> bool:
+    """Is a replacement character in this file a defect?
+
+    Where a person wrote the text it nearly always is - it is what a mangled
+    character turns into when the bytes are decoded with the wrong codec.
+    A topology file or a captured frame may carry one on purpose, so those
+    are exempt.
+    """
+    if path.suffix.lower() in REPLACEMENT_CHAR_EXEMPT_EXTENSIONS:
+        return False
+    if root is None:
+        return True
+    try:
+        relative = path.resolve().relative_to(Path(root).resolve())
+    except ValueError:
+        relative = path
+    if relative.as_posix() in REPLACEMENT_CHAR_EXEMPT_FILES:
+        return False
+    return not any(part in REPLACEMENT_CHAR_EXEMPT_DIRS
+                   for part in relative.parts[:-1])
+
+
+def check_file(path: Path, root: Path | None = None) -> str | None:
     """The problem with ``path``, or ``None`` when the file is fine.
 
-    The problem is a short sentence: what is wrong, and where.
+    The problem is a short sentence: what is wrong, and where.  ``root`` is
+    the tree the file belongs to; it is what the exemptions are judged
+    against.
     """
     try:
         data = path.read_bytes()
@@ -93,11 +135,16 @@ def check_file(path: Path) -> str | None:
     if data.startswith(UTF8_BOM):
         return "carries a UTF-8 BOM"
     try:
-        data.decode("utf-8")
+        text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         byte = data[exc.start] if exc.start < len(data) else 0
         return (f"is not valid UTF-8: {exc.reason} at byte {exc.start} "
                 f"(0x{byte:02x})")
+    if _replacement_char_is_a_defect(path, root):
+        for number, line in enumerate(text.splitlines(), 1):
+            if REPLACEMENT_CHAR in line:
+                return (f"carries the replacement character U+FFFD on line "
+                        f"{number} - the text was decoded with the wrong codec")
     return None
 
 
@@ -115,7 +162,7 @@ def check_tree(root: Path,
     problems: list[tuple[Path, str]] = []
     for path in iter_text_files(root, extensions, excluded, excluded_paths):
         checked += 1
-        problem = check_file(path)
+        problem = check_file(path, root)
         if problem:
             problems.append((path, problem))
     return checked, problems

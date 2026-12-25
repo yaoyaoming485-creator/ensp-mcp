@@ -79,6 +79,39 @@ def test_the_lock_file_is_covered(checker):
     assert "uv.lock" in found
 
 
+def test_a_replacement_character_is_reported(checker, tmp_path):
+    # U+FFFD is valid UTF-8, so it slips through a decoder that guessed
+    # wrong - and the file still reads fine, so nobody notices that a
+    # character was lost
+    path = tmp_path / "mangled.py"
+    path.write_bytes("x = '\ufffd'\n".encode("utf-8"))
+    problem = checker.check_file(path)
+    assert problem is not None
+    assert "replacement character" in problem
+    assert "line 1" in problem
+
+
+def test_a_replacement_character_is_exempt_in_a_topology(checker, tmp_path):
+    # a .topo may carry one on purpose
+    path = tmp_path / "mangled.topo"
+    path.write_bytes("<topo>\ufffd</topo>\n".encode("utf-8"))
+    assert checker.check_file(path) is None
+
+
+def test_a_replacement_character_is_exempt_in_the_evidence(checker, tmp_path):
+    # the evidence directory holds raw captures and reverse-engineering notes
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    path = evidence / "capture.md"
+    path.write_bytes("the guest said: \ufffd\n".encode("utf-8"))
+    assert checker.check_file(path, tmp_path) is None
+
+
+def test_the_exemptions_are_the_ones_the_project_declares(checker):
+    assert ".topo" in checker.REPLACEMENT_CHAR_EXEMPT_EXTENSIONS
+    assert "evidence" in checker.REPLACEMENT_CHAR_EXEMPT_DIRS
+
+
 def test_the_repository_is_utf8_without_a_bom(checker):
     checked, problems = checker.check_tree(ROOT)
     assert checked > 0, "no file was checked at all"

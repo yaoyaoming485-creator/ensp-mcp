@@ -756,6 +756,98 @@ Time Zone(China-Standard-Time) : UTC-08:00
 设备独占时（eNSP 客户端正连着那台设备）相关检查会标 **SKIP** 而不是 FAIL ——
 工具会明确报告「被占用」，而不是假装成功。
 
+## 错误码
+
+`src/ensp_mcp/errors.py` 给 guest 协议的故障定了一套统一的词汇表。工具以前是用
+一句大白话回答失败的，在 MCP 工具里还会带一个 `error_code`，说的是**调用方当时在
+做什么**（`topo_invalid`、`console_no_echo`、`device_unreachable`）。但它完全没说
+**宿主和客机之间到底出了什么事**，而且同一个故障，会因为哪个工具先发现而被叫成
+不同的名字。
+
+协议码说的是故障本身，所以同一个失败，无论在哪里被抓住，码都是同一个：
+
+| 错误码 | 发生了什么 |
+| --- | --- |
+| `handshake_challenge_mismatch` | 串口握手没过：挑战没有原样回显（客机会答 `Invalid key.`），或者挑战压根没来 |
+| `control_disconnected` | 控制通道（客机 TCP 56789）没了 —— 客机关了，或者它压根没在上面应答 |
+| `media_callback_timeout` | 客机没有回连 media server，或者回连没赶上 |
+| `console_unreachable` | VRP 控制台（客机 TCP 40000）根本够不着 |
+| `console_echo_missing` | 控制台接了连接却从不回显命令，所以没法证明命令真的跑了 |
+| `console_timeout` | 控制台连上了，但答复没及时到 |
+| `topo_invalid_encoding` | 拓扑文件不是「无 BOM 的 UTF-8」—— eNSP 会把它读成 0 台设备，而且一声不吭 |
+| `topo_index_out_of_range` | 拓扑要的接口，这个设备型号没有 |
+
+### 码是怎么到调用方手里的
+
+码是**第二个**字段，跟原来那个并排放。工具级的 `error_code` 一个字没改，所以按它
+分支的调用方照常工作：
+
+```json
+{
+  "ok": false,
+  "error_code": "device_unreachable",
+  "protocol_code": "console_unreachable",
+  "error": "cannot reach VRP console at 192.168.56.2:40000 after 4 attempts: ...",
+  "hint": "The device did not answer on its console port. ..."
+}
+```
+
+命令行上码在最前面：
+
+```console
+$ enspctl run R1 "display version"
+error: [console_echo_missing] command 'display version' was not executed by 192.168.56.2 ...
+```
+
+`ensp_tool_registry` 会列出每个工具可能报出的协议码，agent 可以在调用前先查。
+
+### 向后兼容
+
+原来就有的异常类**一个没删、一个没改名**。它们现在是在原有基类**之外**再继承一个
+`ProtocolError`，所以 `except RuntimeError` 和 `except ValueError` 照常捕获，
+`str(exc)` 也还是原来那句话：
+
+```python
+class AgentdError(ProtocolError, RuntimeError): ...
+class TopoError(ProtocolError, ValueError): ...
+```
+
+只有当故障真的是那八个之一时，异常才带码；其余一律 `code = None`，报出来的形状
+和以前一模一样。
+
+## 持续集成
+
+`.github/workflows/ci.yml` 在每次推 main 和每个 pull request 上跑。它只要仓库
+本身：不用装 eNSP、不用 VirtualBox、没有设备在跑、除 Python 包之外不联网。包在
+模块级 import 了 `kernel32`（`agentd.py`），所以 workflow 跑在 `windows-latest` 上。
+
+```console
+$ uv sync --frozen          # dev 组会带上 pytest
+$ uv run pytest             # 跑所有套件
+$ uv run python scripts/check_encoding.py
+```
+
+`tests/` 下的套件是独立程序，不是 pytest 模块：它们打印 `[PASS]` / `[FAIL]` /
+`[SKIP]`，有东西失败就以非零码退出。`tests/test_suites.py` 把它们当子进程跑，
+把输出翻译成 pytest 结果 —— 环境不满足的套件算 **skip**，已知会失败的检查算
+xfail（严格的：缺陷修好的那天套件会变红，直到把标记从表里拿掉），其余算
+**failure**。
+
+### 编码检查
+
+`scripts/check_encoding.py` 检查仓库里每个 `.py`、`.md`、`.toml`、`.yml`、
+`.yaml`、`.json`、`.topo`、`.lock` 文件都是合法 UTF-8 且不带 BOM。它只看字节，
+不解析任何东西。
+
+BOM 值得抓：eNSP 会把带 BOM 的 `.topo` 读成**零台设备**，而且一声不吭 —— 和上面
+那个 UTF-16 写入器一样的静默失败。`src/ensp_mcp/supervise.py` 就带过一个。
+
+检查还会报 **U+FFFD**（替换字符）。它是合法 UTF-8，所以解码器猜错编码时它就
+溜过去了 —— 而文件照样读得通，于是没人发现有个字符丢了。凡是人写的文本，它几
+乎都是损坏；但 `.topo` 或 `evidence/` 下的文件可能故意带一个，所以这些是豁免的
+（脚本里的 `REPLACEMENT_CHAR_EXEMPT_EXTENSIONS` 和
+`REPLACEMENT_CHAR_EXEMPT_DIRS`）。
+
 ## 已知限制
 
 * **屏幕类工具仅供诊断。** `ensp_console_screen` 是 guest 的 Linux 屏位图，
