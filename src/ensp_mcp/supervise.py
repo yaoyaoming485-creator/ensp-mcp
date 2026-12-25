@@ -273,6 +273,12 @@ def run_foreground(root: Path, verbose: bool = True) -> int:
             reason = drv.failed or "no progress"
             print(f"  {dev.name}: {reason} - restarting the device "
                   f"(attempt {attempts[drv.log_prefix]}/5)", flush=True)
+            # reset() gives back the handles this device took - the pipe, the
+            # control socket, the media server - and only this device's.  The
+            # devices that are running keep theirs, so one guest that fails
+            # does not take the lab down with it.  Closing the control socket
+            # is what makes the guest power itself off, so it happens before
+            # the machine is power-cycled.
             drv.reset()
             try:
                 lab.restart_vm(dev)

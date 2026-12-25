@@ -55,7 +55,16 @@ import struct
 import time
 from pathlib import Path
 
+from .console_state import (ConsoleMachine, ConsoleState, MORE_MARK,
+                             PRESS_ANY_KEY, PRESS_ANY_KEY_LOGIN,
+                             VrpConsoleError,
+                             bare_prompt as _bare_prompt,  # noqa: F401
+                             echo_seen as _echo_seen,  # noqa: F401
+                             is_prompt as _is_prompt,  # noqa: F401
+                             strip_ansi as _strip_ansi)  # noqa: F401
 from .errors import ProtocolError, ProtocolErrorCode
+from .transport import (ConsoleTransport, SocketConsoleTransport,
+                       split_endpoint as _split_endpoint)
 
 # ------------------------------------------------------------------ guest --
 
@@ -73,14 +82,10 @@ def split_endpoint(text: str, default_port: int) -> tuple[str, int]:
     port on the loopback, so the endpoint is ``"127.0.0.1:40001"`` while the
     guest still listens on 40000.
     """
-    text = text.strip()
-    if ":" in text:
-        host, _, port = text.rpartition(":")
-        try:
-            return host, int(port)
-        except ValueError as exc:
-            raise AgentdError(f"bad endpoint {text!r}: {exc}") from exc
-    return text, default_port
+    try:
+        return _split_endpoint(text, default_port)
+    except ValueError as exc:
+        raise AgentdError(str(exc)) from exc
 
 
 CONTROL_CODES = {
@@ -97,11 +102,6 @@ CONTROL_CODES = {
 
 PROMPT_MARK = "<Huawei>"
 
-#: VRP pages long output and waits for a key.  A reader that does not answer
-#: it sees a truncated output and a console that never comes back.
-MORE_MARK = "-- More --"
-
-
 class AgentdError(ProtocolError, RuntimeError):
     """Raised when the guest agent refuses or misbehaves.
 
@@ -110,10 +110,6 @@ class AgentdError(ProtocolError, RuntimeError):
     the guest's channels gave up: the handshake, the control channel or the
     media server.
     """
-
-
-class VrpConsoleError(ProtocolError, RuntimeError):
-    """Raised when the VRP console service is unreachable."""
 
 
 # ------------------------------------------------------------------ pipes --
@@ -300,98 +296,96 @@ def _frames(conn: socket.socket, count: int, timeout: float) -> list[bytes]:
 
 # ------------------------------------------------------------------ console --
 
-# A VRP prompt is the device name in angle brackets (user view) or in square
-# brackets (system view), alone on its line.
-_PROMPT_RE = re.compile(r"^(?:<[^>]*>|\[[^\]]*\])\s*$")
-
-# The banner a freshly booted device shows on its console.  It wants a key
-# press before it accepts any command.
-#: the console asks for a key press in two situations: when the device has
-#: just booted ("press any key to get started") and when the session was
-#: left with a "quit" in the user view ("press any key to log on")
-_PRESS_ANY_KEY = "press any key to get started"
-_PRESS_ANY_KEY_LOGIN = "press any key to log on"
-
-
-def _is_prompt(line: str) -> bool:
-    """Is ``line`` a VRP prompt?"""
-    return bool(_PROMPT_RE.match(_strip_ansi(line).strip()))
-
-
-def _strip_ansi(text: str) -> str:
-    """Remove the terminal control sequences the console sends.
-
-    A long command is echoed over several screen lines, and the console
-    inserts a cursor movement (``ESC [ 1 D``) where the line wraps.  Left in,
-    that sequence breaks the comparison with what was typed - the command
-    really did run, but the echo does not look like it.
-    """
-    # CSI sequences (ESC [ ... final byte) and OSC sequences (ESC ] ... BEL)
-    text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
-    text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", text)
-    # other control characters (bell, backspace, ...)
-    return re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)
-
-
-def _echo_seen(text: str, out: str) -> bool:
-    """Did the console echo ``text`` back?
-
-    VRP echoes what was typed, but a long command can be wrapped over several
-    lines - with a cursor movement in the middle - so the comparison ignores
-    whitespace and the control sequences.
-    """
-    if not text:
-        return True
-    clean_out = re.sub(r"\s+", "", _strip_ansi(out))
-    return re.sub(r"\s+", "", text) in clean_out
-
-
-def _bare_prompt(out: str) -> bool:
-    """Is ``out`` nothing but a prompt?
-
-    That is what a console shows when it swallowed the command: the banner
-    was dismissed, the prompt is back, and nothing was executed.
-    """
-    lines = [ln for ln in out.splitlines() if ln.strip()]
-    if not lines:
-        return True
-    return len(lines) == 1 and _is_prompt(lines[0])
-
-
 class VrpConsole:
     """Plain-text VRP console over the guest's TCP 40000.
 
     The service accepts a single client at a time, so keep one connection open
     and issue every command over it.
 
+    This is the thin shell around :class:`~ensp_mcp.console_state.ConsoleMachine`:
+    it owns the *connection* - opening it, retrying it, closing it - and hands
+    the stream to the machine, which owns the *protocol*.  The two are apart on
+    purpose: the protocol can be driven by an in-memory stream in a test, with
+    no guest and no hardware at all.
+
     A device that has just booted answers with ``Press any key to get
     started``.  One throw-away newline is *not* enough to get past it: if that
     newline arrives before VRP reaches the banner, it is swallowed, and the
     next line - the first real command - is then consumed as the key press.
     The command never runs, and the console hands back the banner as if it
-    were the result.  :meth:`wake` therefore keeps watching the banner until
-    the device really sits at a prompt, and :meth:`run` verifies that every
-    command was echoed back before it reports success.
+    were the result.  The machine therefore keeps watching the banner until
+    the device really sits at a prompt, and verifies that every command was
+    echoed back before it reports success.
     """
-
-    #: lower bound for the "wait until the prompt comes back" window
-    min_prompt_wait: float = 6.0
 
     def __init__(self, guest_ip: str, port: int = VRP_CONSOLE_PORT,
                  timeout: float = 5.0, connect_retries: int = 4,
-                 retry_delay: float = 1.5, wake: bool = True):
+                 retry_delay: float = 1.5, wake: bool = True,
+                 wake_timeout: float = 12.0,
+                 transport: ConsoleTransport | None = None):
         self.guest_ip, self.port = split_endpoint(guest_ip, port)
         self.timeout = timeout
         self.connect_retries = connect_retries
         self.retry_delay = retry_delay
-        self.sock: socket.socket | None = None
+        #: how long the boot banner gets before the session is given up on
+        self.wake_timeout = wake_timeout
+        #: how the session is opened; the default is a TCP socket
+        self.transport = transport or SocketConsoleTransport()
+        self._machine: ConsoleMachine | None = None
         self.banner = ""
         self._ready = False
         #: wait out the boot banner before the first command.  A console that
         #: is busy announcing a flapping port never shows a prompt, and the
         #: wait would run out its whole budget every time.
         self.wake_on_connect = wake
+        self._default_prompt_wait = 6.0
 
+    # ---- the stream ----------------------------------------------------
+    @property
+    def sock(self):
+        """The stream the session runs on, or None when there is no session."""
+        return self._machine.stream if self._machine is not None else None
+
+    @sock.setter
+    def sock(self, stream):
+        """Run the session over an existing stream.
+
+        This is how a test drives the console: it hands the machine a fake
+        stream instead of letting the transport open a socket.
+        """
+        self._machine = (ConsoleMachine(stream,
+                                        label=f"{self.guest_ip}:{self.port}",
+                                        min_prompt_wait=self._default_prompt_wait,
+                                        wake_timeout=self.wake_timeout)
+                         if stream is not None else None)
+
+    @property
+    def min_prompt_wait(self) -> float:
+        """Lower bound for the "wait until the prompt comes back" window."""
+        if self._machine is not None:
+            return self._machine.min_prompt_wait
+        return self._default_prompt_wait
+
+    @min_prompt_wait.setter
+    def min_prompt_wait(self, value: float) -> None:
+        self._default_prompt_wait = value
+        if self._machine is not None:
+            self._machine.min_prompt_wait = value
+
+    @property
+    def state(self) -> ConsoleState:
+        """Where the session is."""
+        if self._machine is None:
+            return ConsoleState.DISCONNECTED
+        return self._machine.state
+
+    def _machine_or_fail(self) -> ConsoleMachine:
+        if self._machine is None:
+            raise VrpConsoleError("console not connected",
+                                  ProtocolErrorCode.CONSOLE_UNREACHABLE)
+        return self._machine
+
+    # ---- the session ---------------------------------------------------
     def connect(self) -> "VrpConsole":
         """Open the console, retrying while the previous session is released.
 
@@ -402,23 +396,24 @@ class VrpConsole:
         """
         last: OSError | None = None
         for attempt in range(1, self.connect_retries + 1):
-            s = socket.socket()
-            s.settimeout(self.timeout)
             try:
-                s.connect((self.guest_ip, self.port))
+                stream = self.transport.open(f"{self.guest_ip}:{self.port}",
+                                             timeout=self.timeout)
             except OSError as exc:
                 last = exc
-                s.close()
                 if attempt < self.connect_retries:
                     time.sleep(self.retry_delay)
                 continue
-            self.sock = s
+            self.sock = stream
             self._ready = False
             time.sleep(0.3)
             # get past the "press any key" banner and wait for a real prompt
             self.banner = self.wake() if self.wake_on_connect else ""
             if not self.wake_on_connect:
                 self._ready = True
+                # the caller does not want to wait out the banner, so the
+                # machine must not try to wake the console again
+                self._machine.mark_ready()
             # no paging: a long output would stop at "-- More --" and wait
             # for a key that nobody presses
             try:
@@ -433,11 +428,10 @@ class VrpConsole:
             ProtocolErrorCode.CONSOLE_UNREACHABLE)
 
     def close(self) -> None:
-        if self.sock is not None:
-            try:
-                self.sock.close()
-            finally:
-                self.sock = None
+        """Close the session and the stream behind it."""
+        if self._machine is not None:
+            self._machine.close()
+            self._machine = None
 
     def __enter__(self) -> "VrpConsole":
         return self.connect()
@@ -445,200 +439,41 @@ class VrpConsole:
     def __exit__(self, *_exc) -> None:
         self.close()
 
-    def _drain(self, seconds: float) -> str:
-        if self.sock is None:
-            return ""
-        end = time.time() + seconds
-        out = b""
-        while time.time() < end:
-            self.sock.settimeout(max(0.05, end - time.time()))
-            try:
-                chunk = self.sock.recv(8192)
-            except socket.timeout:
-                break
-            except OSError:
-                break
-            if not chunk:
-                break
-            out += chunk
-            if MORE_MARK.encode() in chunk:
-                # the device is waiting for a key to show the next page
-                try:
-                    self.sock.sendall(b" ")
-                except OSError:
-                    pass
-        return out.decode("utf-8", "replace")
-
+    # ---- the protocol, handed to the machine ----------------------------
     def send(self, text: str) -> None:
-        if self.sock is None:
-            raise VrpConsoleError("console not connected",
-                                  ProtocolErrorCode.CONSOLE_UNREACHABLE)
-        self.sock.sendall(text.encode("utf-8"))
+        """Write text to the console."""
+        self._machine_or_fail().send(text)
 
     def command(self, cmd: str, wait: float = 1.5) -> str:
+        """Write a command and read what comes back within ``wait``."""
         self.send(cmd.rstrip("\r\n") + "\r\n")
         return self._drain(wait)
 
-    def wake(self, seconds: float = 12.0) -> str:
-        """Bring the session to a real VRP prompt and return what was read.
-
-        A device that has just booted shows ``Press any key to get started``
-        and swallows the first line it receives.  Sending a single key and
-        moving on is a race: when the key arrives before VRP reaches the
-        banner it is lost, and the caller's first command is then eaten as
-        the key press.  So the banner is watched until it is gone *and* a
-        prompt shows up, and the key is pressed again if it is still there.
-        """
-        if self.sock is None:
-            raise VrpConsoleError("console not connected",
-                                  ProtocolErrorCode.CONSOLE_UNREACHABLE)
-        out = self._drain(0.5)
-        tail = out
-        end = time.time() + seconds
-        presses = 0
-        knocks = 0
-        while time.time() < end:
-            if (_PRESS_ANY_KEY in tail.lower()
-                    or _PRESS_ANY_KEY_LOGIN in tail.lower()):
-                if presses >= 3:
-                    break
-                presses += 1
-                try:
-                    self.sock.sendall(b"\r\n")
-                except OSError:
-                    pass
-                tail = self._drain(1.2)
-                out += tail
-                continue
-            lines = [ln for ln in tail.splitlines() if ln.strip()]
-            if lines and _is_prompt(lines[-1]):
-                self._ready = True
-                break
-            # An idle console prints nothing, so there is no line to judge by
-            # and the wait would run out its whole budget every time.  A
-            # newline makes the device answer with its prompt - which is what
-            # a person at the console would do.
-            if knocks < 3:
-                knocks += 1
-                try:
-                    self.sock.sendall(b"\r\n")
-                except OSError:
-                    pass
-                time.sleep(0.2)
-            tail = self._drain(0.4)
-            out += tail
-        return out
+    def wake(self, seconds: float | None = None) -> str:
+        """Bring the session to a real VRP prompt and return what was read."""
+        return self._machine_or_fail().wake(seconds)
 
     def ensure_ready(self) -> None:
-        """Make sure the console is past the banner before sending a command."""
-        if not self._ready:
-            self.wake()
+        """Make sure the console is past the banner before sending anything."""
+        self._machine_or_fail().ensure_ready()
 
-    def _drain_until_prompt(self, seconds: float) -> tuple[str, bool]:
-        """Read until the VRP prompt reappears, or the window expires.
-
-        VRP echoes the command, prints its output and then the prompt again.
-        Waiting for the prompt is far more reliable than a fixed sleep: a
-        'display' of a big table can take much longer than a short command.
-
-        Returns the output and whether the prompt came back.  The two are
-        different faults: a prompt that never came back means the console
-        went quiet, while a prompt that came back without the echo means the
-        command did not reach the CLI.
-        """
-        out = ""
-        got_prompt = False
-        end = time.time() + seconds
-        while time.time() < end:
-            out += self._drain(0.3)
-            # the prompt is the last non-empty line we have seen
-            lines = [ln for ln in out.splitlines() if ln.strip()]
-            if lines and _is_prompt(lines[-1]):
-                got_prompt = True
-                break
-        return out, got_prompt
-
-    def _execute(self, cmd: str, wait: float, until_prompt: bool) -> tuple[str, bool | None]:
-        """Run a command and return its output and whether the prompt came back.
-
-        The second value is ``None`` when the caller did not wait for a
-        prompt at all, so it cannot be told apart from a prompt that did come
-        back.
-        """
-        text = cmd.rstrip("\r\n")
-        self.send(text + "\r\n")
-        if until_prompt:
-            return self._drain_until_prompt(max(wait, self.min_prompt_wait))
-        return self._drain(wait), None
+    def _drain(self, seconds: float) -> str:
+        return self._machine_or_fail().drain(seconds)
 
     def exec_one(self, cmd: str, wait: float = 1.5, until_prompt: bool = True,
                  verify: bool = True, attempts: int = 3) -> str:
-        """Run one command, prove that it ran, and return its output.
-
-        VRP echoes every command it receives, so the echo is used as proof
-        that the command really reached the CLI.  A command that was swallowed
-        by the boot banner is retried after waking the console; if it still
-        does not come back, the call fails loudly instead of handing the
-        banner to the caller as if it were the output.
-
-        The echo of a long command is wrapped over several screen lines, and a
-        device whose port keeps flapping interleaves its log messages with
-        that echo - the command then *did* run, but its echo is in pieces.
-        Such a command is therefore tried again a few times before it is
-        called a failure.
-        """
-        self.ensure_ready()
-        text = cmd.rstrip("\r\n")
-        out, got_prompt = self._execute(cmd, wait, until_prompt)
-        if not verify:
-            return out
-        for attempt in range(1, max(1, attempts) + 1):
-            if _echo_seen(text, out):
-                return out
-            if (_PRESS_ANY_KEY in out.lower() or _PRESS_ANY_KEY_LOGIN in out.lower()
-                    or _bare_prompt(out)):
-                # The command never reached the CLI - it was eaten by the
-                # "press any key" banner, or the session is not accepting
-                # input at all.  Wake the console and try again, so a
-                # command is never executed twice.
-                self._ready = False
-                self.wake()
-            elif attempt >= max(1, attempts):
-                break
-            time.sleep(0.4)
-            out, got_prompt = self._execute(cmd, wait, until_prompt)
-        if got_prompt is False:
-            # the console went quiet: it never came back to a prompt, so the
-            # command may or may not have run - that is a different fault from
-            # a console that answered but did not echo
-            window = max(wait, self.min_prompt_wait)
-            raise VrpConsoleError(
-                f"command {cmd!r} got no answer from {self.guest_ip} within "
-                f"{window:.0f}s - the console never came back to a prompt",
-                ProtocolErrorCode.CONSOLE_TIMEOUT)
-        raise VrpConsoleError(
-            f"command {cmd!r} was not executed by {self.guest_ip} "
-            f"(the console did not echo it after {attempts} attempts); the device "
-            f"is not accepting input on {self.guest_ip}:{self.port}",
-            ProtocolErrorCode.CONSOLE_ECHO_MISSING
-        )
+        """Run one command, prove that it ran, and return its output."""
+        return self._machine_or_fail().execute(
+            cmd, wait=wait, until_prompt=until_prompt, verify=verify,
+            attempts=attempts)
 
     def run(self, commands: list[str], wait: float = 1.5,
             until_prompt: bool = True, verify: bool = True) -> str:
-        """Run several commands on one session and return everything.
+        """Run several commands on one session and return everything."""
+        return self._machine_or_fail().run(commands, wait=wait,
+                                           until_prompt=until_prompt,
+                                           verify=verify)
 
-        Each command is followed by a read that waits for the VRP prompt (or
-        the timeout), so a slow command is never cut off half way.
-        """
-        chunks = []
-        for cmd in commands:
-            chunks.append(f"=== {cmd}\n")
-            chunks.append(self.exec_one(cmd, wait=wait, until_prompt=until_prompt,
-                                        verify=verify))
-        return "".join(chunks)
-
-
-# --------------------------------------------------------------- discovery --
 
 def close_without_trace(sock: socket.socket) -> None:
     """Close a probe socket with a RST, so the guest reaps it at once.

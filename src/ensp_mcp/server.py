@@ -1089,6 +1089,17 @@ def ensp_vrp_command(guest_ip: str, commands: list[str], wait: float = 1.5) -> s
     timeout it cannot win: it reports ``error_code: console_held_by_ensp_client``
     together with the process that holds it and what to do about it.
 
+    **A command that is not echoed may have run anyway.**  The echo is the
+    only proof that a command did *not* reach the CLI, so a command whose echo
+    is missing is tried again - up to three times.  That is the right trade for
+    a command the boot banner ate and the wrong one for a command that is not
+    idempotent (``reboot``, ``reset``, a write to flash).  Before replaying
+    such a command, read the device back (``display version``,
+    ``display current-configuration``) and decide from what it says.  The
+    ``protocol_code`` says which fault it was: ``console_echo_missing`` (the
+    console answered, without the echo), ``console_timeout`` (it went quiet),
+    ``console_unreachable`` (it closed).
+
     Args:
         guest_ip: the device's address on the host-only subnet, e.g. "192.168.56.2".
         commands: the VRP commands to run, in order.

@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 
 from .agentd import (AGENTD_CONTROL_PORT, CONTROL_CODES, MediaServer,
                      SerialPipeServer, build_handshake_reply)
+from .channels import Channel, ChannelName, ChannelSet, START_ORDER
 from .errors import ProtocolErrorCode
 from .lab import LOCAL_PORT_BASE
 
@@ -296,6 +297,32 @@ class UdpRelay:
         self.socks.clear()
 
 
+class _HandleChannel(Channel):
+    """A channel that owns a handle and gives it back on close.
+
+    The handle is whatever the channel holds: the named pipe of the serial
+    channel, the socket of the control channel, the listening socket of the
+    media server.  They all have a ``close()``, and closing them twice is
+    harmless, so one class covers the three of them.
+    """
+
+    def __init__(self, name: ChannelName):
+        super().__init__(name)
+        self.handle = None
+
+    def close(self) -> None:
+        handle, self.handle = self.handle, None
+        if handle is None:
+            return
+        closer = getattr(handle, "close", None)
+        if closer is None:
+            return
+        try:
+            closer()
+        except OSError:
+            pass
+
+
 @dataclass
 class HostOptions:
     """Everything the host side needs to drive one guest."""
@@ -357,6 +384,25 @@ class HostDevice:
     last_try: float = 0.0
     #: relays the VRP's interface traffic to the linked devices
     relay: "UdpRelay | None" = None
+
+    def __post_init__(self) -> None:
+        """Give this device its own channels.
+
+        The set belongs to this device alone: releasing it never touches
+        another device's handles, so a guest that fails to come up does not
+        take the running guests with it.
+
+        All four channels of the guest are in the set, so the release order
+        covers all of them.  The console is a per-session channel - whoever
+        opens it owns it and gives it back with the session - so its slot is
+        normally empty; it is here so that a session parked on the device is
+        released before the device's other channels, and not after.
+        """
+        self.channels = ChannelSet(self.log_prefix)
+        self._serial_channel = self.channels.add(_HandleChannel(ChannelName.SERIAL))
+        self._control_channel = self.channels.add(_HandleChannel(ChannelName.CONTROL))
+        self._media_channel = self.channels.add(_HandleChannel(ChannelName.MEDIA))
+        self._console_channel = self.channels.add(_HandleChannel(ChannelName.CONSOLE))
 
     # ------------------------------------------------------------------ --
     def log(self, msg: str) -> None:
@@ -440,6 +486,14 @@ class HostDevice:
                 self.log(f"pipe: {exc}")
                 return
             self.log("pipe: VirtualBox connected")
+            if self._stop.is_set():
+                # the device was stopped while the pipe was being opened
+                server.close()
+                return
+            # the pipe belongs to this device's serial channel from here on,
+            # so it is released with the others
+            self._serial_channel.handle = server
+            self.channels.mark_open(ChannelName.SERIAL)
             try:
                 challenge = self._read(handle, 4, timeout=180.0)
                 if len(challenge) < 4:
@@ -479,6 +533,7 @@ class HostDevice:
                 self.log(f"pipe: {type(exc).__name__}: {exc}")
             finally:
                 server.close()
+                self._serial_channel.handle = None
                 self._serial_ready.clear()
                 time.sleep(1.0)
 
@@ -527,6 +582,9 @@ class HostDevice:
             return
         self.log(f"media: listening on {self.opts.bind_host or self.opts.host_ip}:"
                  f"{self.opts.media_port}")
+        # the listening socket belongs to this device's media channel
+        self._media_channel.handle = server
+        self.channels.mark_open(ChannelName.MEDIA)
         try:
             while not self._stop.is_set():
                 try:
@@ -576,6 +634,7 @@ class HostDevice:
                 time.sleep(0.5)
         finally:
             server.close()
+            self._media_channel.handle = None
 
     def _warm_arp(self) -> None:
         """Make sure the host can reach the guest's address.
@@ -638,6 +697,11 @@ class HostDevice:
                     # completes as soon as the guest starts listening.
                     sock = socket.create_connection(
                         self._agent_target(), timeout=30.0)
+                    if self._stop.is_set():
+                        # the device was stopped while the connect was in
+                        # flight: give the socket back instead of parking it
+                        sock.close()
+                        return
                     self.log(f"control: connected {self._agent_target()[0]}:"
                              f"{self._agent_target()[1]}")
                     # The guest's agentd accepts exactly one control connection
@@ -647,6 +711,9 @@ class HostDevice:
                     # fill the guest's accept queue with connections that
                     # agentd never accepts.
                     self.control_up.set()
+                    # the socket belongs to this device's control channel
+                    self._control_channel.handle = sock
+                    self.channels.mark_open(ChannelName.CONTROL)
                     break
                 except OSError as exc:
                     if not complained:
@@ -694,14 +761,23 @@ class HostDevice:
                         self.ready.set()
             except OSError as exc:
                 self.log(f"control: {type(exc).__name__}: {exc}")
-                # A failure is *not* a ready device: the supervisor restarts
-                # the machine, so "ready" must stay clear.
-                self._fail(str(exc), ProtocolErrorCode.CONTROL_DISCONNECTED)
+                if self._stop.is_set():
+                    # an orderly stop: the device was told to go away
+                    pass
+                elif self._control_channel.handle is None:
+                    # the socket was released on purpose - the device is being
+                    # recycled for another attempt, not failing
+                    pass
+                else:
+                    # A failure is *not* a ready device: the supervisor restarts
+                    # the machine, so "ready" must stay clear.
+                    self._fail(str(exc), ProtocolErrorCode.CONTROL_DISCONNECTED)
             finally:
                 try:
                     sock.close()
                 except OSError:
                     pass
+                self._control_channel.handle = None
                 # The guest can never be reached on the control port again:
                 # agentd accepted one connection and will not accept a
                 # second one, so a lost control channel means the device has
@@ -714,10 +790,28 @@ class HostDevice:
 
     # ------------------------------------------------------------------ --
     def start(self, wait_ready: bool = True, ready_timeout: float = 240.0) -> "HostDevice":
+        """Take the device's channels up, in the order the guest expects.
+
+        The media server comes first: the guest dials back to it as soon as
+        it has the handshake, so it has to be listening by then.  The
+        handshake comes next - the guest only listens on its control port
+        once the handshake is done - and the control channel last, because
+        it is the one that drives the guest's start-up.
+        """
         self.relay = UdpRelay(self.opts.bind_host or self.opts.host_ip,
                               self.opts.peers, self.log_prefix)
         self.relay.start()
-        for fn in (self._serial_worker, self._media_worker, self._control_worker):
+        # the order comes from the channels module, so there is one place
+        # that says which channel comes up when
+        workers = {
+            ChannelName.MEDIA: self._media_worker,
+            ChannelName.SERIAL: self._serial_worker,
+            ChannelName.CONTROL: self._control_worker,
+        }
+        for name in START_ORDER:
+            fn = workers.get(name)
+            if fn is None:
+                continue
             t = threading.Thread(target=fn, daemon=True)
             t.start()
             self._threads.append(t)
@@ -726,16 +820,36 @@ class HostDevice:
         return self
 
     def stop(self) -> None:
+        """Stop the device and give back everything it holds.
+
+        The channels are released in the reverse of the order they came up
+        in, and each one is released on its own: a device that is being
+        stopped never takes another device's handles with it.
+
+        Closing the control connection is what makes the guest power itself
+        off, so that is the point of an orderly shutdown rather than an
+        accident - the console goes first, then the control connection, then
+        the host-side handles of the serial pipe and the media server.
+        """
         self._stop.set()
         if self.relay is not None:
             self.relay.stop()
+        self.channels.close()
+        for exc in self.channels.errors:
+            self.log(f"channel: {type(exc).__name__}: {exc}")
+        # wait for the workers to notice the stop, so that none of them
+        # installs a handle after the channels were released
+        for t in self._threads:
+            t.join(timeout=2.0)
 
     def reset(self) -> None:
         """Get ready for another attempt.
 
         A guest that loses the control handshake aborts and powers itself
         off; when the machine is started again the drivers have to be ready
-        for the next handshake.
+        for the next handshake.  The handles this device took are given back
+        first - only this device's, never another one's - so the next
+        attempt starts from a clean slate.
         """
         self.ready.clear()
         self.failed = ""
@@ -745,6 +859,12 @@ class HostDevice:
         self.control_up.clear()
         self._serial_ready.clear()
         self._media_ready.clear()
+        self.channels.close()
+        for exc in self.channels.errors:
+            self.log(f"channel: {type(exc).__name__}: {exc}")
+        # the next attempt is a new round: what went wrong in this one is
+        # history from now on, and the new one starts clean
+        self.channels.clear_errors()
 
     @property
     def started(self) -> bool:

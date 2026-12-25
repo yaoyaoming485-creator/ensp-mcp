@@ -13,6 +13,7 @@ Run with:  uv run python tests/test_console_text.py
 """
 from __future__ import annotations
 
+import socket
 import sys
 
 sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -88,7 +89,9 @@ class FakeVrpDevice:
 
     def recv(self, _n: int) -> bytes:
         if not self.pending:
-            return b""
+            # a real socket blocks and then times out when nothing arrives;
+            # it only returns b"" when the peer closed the connection
+            raise socket.timeout("nothing to read")
         out, self.pending = self.pending, ""
         return out.encode("utf-8")
 
