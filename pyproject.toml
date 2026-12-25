@@ -11,9 +11,19 @@ dependencies = ["mcp>=2.3.0"]
 ensp-mcp = "ensp_mcp.server:main"
 enspctl = "ensp_mcp.cli:main"
 
+# The test tools.  uv installs this group by default, so `uv sync` is enough
+# to get a working `uv run pytest`.
+[dependency-groups]
+dev = ["pytest>=8.0"]
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/ensp_mcp"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# -ra: report the skips and the xfails as well, they are part of the result
+addopts = "-ra"

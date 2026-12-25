@@ -5,12 +5,35 @@ __pycache__/
 .venv/
 venv/
 
+# Test and tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
 # Build output
 build/
 dist/
 
 # Test output written by tests/mcp_client.py
 tests/out/
+
+# Local labs, as `enspctl lab create <name> --root <dir>` makes them:
+# the topology, one VirtualBox machine per device and a manifest.  Anchored
+# at the top level, so the committed examples under examples/ are untouched.
+/demo/
+/demo*/
+/mux/
+/labs/
+
+# Captures and the logs of a local run
+*.pcap
+*.pcapng
+*.etl
+*.log
+# ... except the boot capture, which is evidence and is committed on purpose
+!evidence/*.log
 
 # OS
 Thumbs.db

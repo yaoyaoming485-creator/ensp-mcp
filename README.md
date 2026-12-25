@@ -777,6 +777,38 @@ The lesson worth keeping: the test suites verified structure, round-tripping and
 the MCP protocol, but never that eNSP *accepted* a generated file. Format
 conformance is not the same as the consumer accepting the output.
 
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and on every pull
+request. It needs nothing but the repository itself: no eNSP installation, no
+VirtualBox, no running device, no network access beyond the Python packages.
+The package imports `kernel32` at module level (`agentd.py`), so the workflow
+runs on `windows-latest`.
+
+```console
+$ uv sync --frozen          # the dev group brings pytest
+$ uv run pytest             # every suite
+$ uv run python scripts/check_encoding.py
+```
+
+The suites in `tests/` are standalone programs, not pytest modules: they print
+`[PASS]` / `[FAIL]` / `[SKIP]` lines and exit non-zero when something failed.
+`tests/test_suites.py` runs them as subprocesses and translates their output
+into pytest results - a suite whose environment is missing is **skipped**, a
+check that is **known to fail** is an xfail (strict: the day the defect is
+gone, the suite goes red until the marker is taken out of the table), and
+anything else is a **failure**.
+
+### The encoding check
+
+`scripts/check_encoding.py` checks that every `.py`, `.md`, `.toml`, `.yml`,
+`.yaml`, `.json` and `.topo` file in the repository is valid UTF-8 and carries
+no BOM. It looks at the bytes and parses nothing.
+
+A BOM is worth catching: eNSP reads a `.topo` that carries one as a file with
+**zero devices** and no error at all - the same silent failure as the UTF-16
+writer described above. `src/ensp_mcp/supervise.py` did have one.
+
 ## Known limitations
 
 * **The screen tools are diagnostic only.** `ensp_console_screen` is a bitmap

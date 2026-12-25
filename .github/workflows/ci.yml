@@ -1,0 +1,51 @@
+# The offline CI.
+#
+# Everything it needs is in the repository: no eNSP installation, no
+# VirtualBox, no running device and no network access beyond the Python
+# packages.  The suites that do want a live environment skip themselves when
+# it is not there - see tests/test_suites.py.
+#
+# Windows only: the package imports kernel32 at module level (agentd.py), so
+# it cannot even be imported anywhere else.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: check out the repository
+        uses: actions/checkout@v4
+
+      - name: install uv
+        uses: astral-sh/setup-uv@v10
+        with:
+          # the version that produced the committed uv.lock
+          version: "0.12.17"
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: install the dependencies
+        # --frozen: the lock is used as it is, it is never re-resolved here
+        run: uv sync --frozen --python 3.13
+
+      - name: check that the text files are UTF-8 without a BOM
+        run: uv run --frozen python scripts/check_encoding.py
+
+      - name: run the test suites
+        run: uv run --frozen pytest
